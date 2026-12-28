@@ -12,8 +12,18 @@ Catatan arsitektur:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from typing import Final
+
+
+class GameState(Enum):
+    """Status layar aktif pada state machine Box This Lap."""
+
+    PRE_RACE = auto()
+    RACING = auto()
+    PAUSED = auto()
+    POST_RACE = auto()
 
 # ---------------------------------------------------------------------------
 # Identitas Proyek & Direktori
@@ -71,24 +81,24 @@ COMPOUNDS: Final[dict[str, CompoundSpec]] = {
         code="S",
         c_k=3.0,
         base_lap_time=80.0,
-        color_hex="#FF3B5C",
-        color_rgb=(255, 59, 92),
+        color_hex="#E63946",
+        color_rgb=(230, 57, 70),
     ),
     "Medium": CompoundSpec(
         name="Medium",
         code="M",
         c_k=2.0,
         base_lap_time=80.8,
-        color_hex="#FFB703",
-        color_rgb=(255, 183, 3),
+        color_hex="#F4B400",
+        color_rgb=(244, 180, 0),
     ),
     "Hard": CompoundSpec(
         name="Hard",
         code="H",
         c_k=1.4,
         base_lap_time=81.6,
-        color_hex="#E4F0FF",
-        color_rgb=(228, 240, 255),
+        color_hex="#E6EBF2",
+        color_rgb=(230, 235, 242),
     ),
 }
 
@@ -100,24 +110,24 @@ ENGINE_MODES: Final[dict[str, EngineModeSpec]] = {
         code="ECO",
         m_e=0.85,
         lap_time_delta=0.7,
-        color_hex="#2EC4B6",
-        color_rgb=(46, 196, 182),
+        color_hex="#22C58B",
+        color_rgb=(34, 197, 132),
     ),
     "Normal": EngineModeSpec(
         name="Normal",
         code="NRM",
         m_e=1.00,
         lap_time_delta=0.0,
-        color_hex="#60A5FA",
-        color_rgb=(96, 165, 250),
+        color_hex="#8B95A5",
+        color_rgb=(139, 149, 165),
     ),
     "Push": EngineModeSpec(
         name="Push",
         code="PSH",
         m_e=1.25,
         lap_time_delta=-0.6,
-        color_hex="#F97316",
-        color_rgb=(249, 115, 22),
+        color_hex="#FF6B2C",
+        color_rgb=(255, 107, 44),
     ),
 }
 
@@ -157,51 +167,101 @@ MAX_FRAME_DT: Final[float] = 0.05
 BASE_SIM_SPEED: Final[float] = 10.0
 FAST_SPEED_MULT: Final[float] = 4.0
 
+# Skala spasi 4-pt (Hallmark token spacing)
+SPACING: Final[dict[str, int]] = {
+    "xs": 4,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 24,
+}
+
 # Wilayah layout (x, y, width, height) untuk jendela 1280 x 720
+# Grid sejajar presisi: batas bawah track_panel (512) == controls_panel (512);
+# batas atas & bawah chart_panel (524..704) == history_panel (524..704).
 LAYOUT: Final[dict[str, tuple[int, int, int, int]]] = {
     "top_bar": (0, 0, 1280, 56),
     "track_panel": (16, 68, 840, 444),
     "chart_panel": (16, 524, 840, 180),
-    "telemetry_panel": (872, 68, 392, 260),
-    "controls_panel": (872, 340, 392, 172),
+    "telemetry_panel": (872, 68, 392, 246),
+    "controls_panel": (872, 326, 392, 186),
     "history_panel": (872, 524, 392, 180),
 }
 
-# Ukuran font minimal >= 16 px agar nyaman dibaca pada resolusi 1280 x 720
+# Ukuran font minimal >= 16 px untuk teks utama agar nyaman dibaca pada 1280 x 720
 FONT_SIZES: Final[dict[str, int]] = {
     "small": 16,
     "body": 18,
     "subtitle": 20,
     "title": 26,
-    "hero": 40,
+    "hero": 38,
 }
 
-# Palet warna kontras tinggi (tema pit wall & aspal gelap, rasio kontras teks >= 4.5:1)
+# Hallmark · Carbon Pit-Wall locked color tokens (tanpa RGB inline di renderer)
+# Netral grafit karbon hangat, kontras teks >= 7:1, bebas #000000 / #FFFFFF murni.
 COLORS: Final[dict[str, tuple[int, int, int]]] = {
-    "bg": (11, 15, 23),
-    "panel": (20, 27, 40),
-    "panel_alt": (28, 37, 54),
-    "panel_border": (52, 67, 94),
-    "track_grass": (16, 32, 30),
-    "track_asphalt": (46, 53, 66),
-    "track_border": (76, 88, 108),
-    "track_pit_lane": (36, 42, 54),
-    "kerb_red": (220, 53, 69),
-    "kerb_white": (238, 244, 252),
-    "text_primary": (241, 245, 249),
-    "text_secondary": (163, 179, 204),
-    "text_muted": (124, 141, 168),
-    "player_car": (34, 211, 238),
-    "rival_car": (244, 63, 94),
-    "accent_cyan": (34, 211, 238),
-    "accent_green": (34, 197, 94),
-    "accent_amber": (245, 158, 11),
+    # Permukaan & bingkai (hairline 1 px)
+    "bg": (13, 15, 18),
+    "panel": (20, 23, 28),
+    "panel_alt": (26, 30, 37),
+    "panel_recessed": (15, 18, 22),
+    "panel_border": (42, 47, 56),
+    "panel_divider": (34, 38, 46),
+    "overlay_bg": (10, 12, 15),
+    "toast_bg": (22, 26, 33),
+    # Lingkungan Sirkuit Nusantara 2D
+    "track_grass": (22, 34, 28),
+    "track_grass_stripe": (26, 40, 33),
+    "track_contour": (30, 46, 38),
+    "track_gravel": (86, 80, 68),
+    "track_gravel_edge": (62, 58, 50),
+    "track_runoff": (34, 38, 45),
+    "track_border": (56, 62, 72),
+    "track_asphalt": (45, 49, 57),
+    "track_racing_line": (33, 36, 43),
+    "track_white_line": (192, 199, 210),
+    "track_pit_lane": (36, 40, 48),
+    "track_pit_wall": (74, 81, 94),
+    "track_garage": (26, 30, 37),
+    "track_garage_roof": (37, 42, 51),
+    "track_grid_box": (176, 184, 196),
+    "track_sector_1": (230, 57, 70),
+    "track_sector_2": (56, 189, 248),
+    "track_sector_3": (244, 180, 0),
+    "kerb_red": (214, 48, 58),
+    "kerb_white": (232, 236, 242),
+    "pit_box_fill": (40, 46, 56),
+    "shadow": (10, 12, 15),
+    # Tipografi
+    "text_primary": (238, 241, 246),
+    "text_secondary": (156, 165, 180),
+    "text_muted": (108, 117, 132),
+    "text_dark": (15, 17, 21),
+    # Mobil & livery
+    "player_car": (56, 189, 248),
+    "player_car_dark": (24, 118, 166),
+    "rival_car": (230, 57, 70),
+    "rival_car_dark": (148, 28, 38),
+    "car_wheel": (18, 20, 24),
+    "car_cockpit": (16, 19, 24),
+    "car_helmet_player": (238, 241, 246),
+    "car_helmet_rival": (244, 180, 0),
+    # Aksen siaran & status semantik
+    "accent_racing": (230, 57, 70),
+    "accent_cyan": (56, 189, 248),
+    "accent_green": (34, 197, 132),
+    "accent_amber": (244, 180, 0),
     "accent_red": (239, 68, 68),
-    "compound_soft": (255, 59, 92),
-    "compound_medium": (255, 183, 3),
-    "compound_hard": (228, 240, 255),
-    "button_bg": (32, 43, 62),
-    "button_hover": (46, 61, 88),
-    "button_active": (30, 96, 130),
-    "overlay_bg": (8, 12, 20),
+    "accent_orange": (255, 107, 44),
+    "compound_soft": (230, 57, 70),
+    "compound_medium": (244, 180, 0),
+    "compound_hard": (230, 235, 242),
+    # Interaksi tombol & grafik
+    "button_bg": (28, 32, 39),
+    "button_hover": (38, 44, 54),
+    "button_active": (35, 41, 52),
+    "button_disabled_bg": (20, 23, 28),
+    "button_disabled_border": (34, 38, 46),
+    "chart_grid": (30, 35, 43),
+    "smoke_particle": (165, 172, 184),
 }

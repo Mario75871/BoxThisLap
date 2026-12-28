@@ -82,31 +82,34 @@ def test_headless_prerace_mode_santai(tmp_path: Path) -> None:
 
 
 def test_headless_postrace_selesai_penuh(tmp_path: Path) -> None:
-    """Pada kecepatan 4x, 1950 frame sudah menyelesaikan 15 lap hingga POST_RACE."""
-    shot_path = tmp_path / "postrace.png"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(PROJECT_ROOT / "main.py"),
-            "--autostart",
-            "--speed",
-            "4",
-            "--frames",
-            "1950",
-            "--shot",
-            str(shot_path),
-        ],
-        cwd=str(PROJECT_ROOT),
-        env=_headless_env(),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    """Pada kecepatan 4x, 1950 frame sudah menyelesaikan 15 lap hingga POST_RACE Tab 1 & Tab 2."""
+    for tab in (0, 1):
+        shot_path = tmp_path / f"postrace_tab{tab}.png"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "main.py"),
+                "--autostart",
+                "--speed",
+                "4",
+                "--post-tab",
+                str(tab),
+                "--frames",
+                "1950",
+                "--shot",
+                str(shot_path),
+            ],
+            cwd=str(PROJECT_ROOT),
+            env=_headless_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
 
-    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
-    assert "state=POST_RACE" in proc.stdout
-    assert shot_path.exists()
-    assert _read_png_dimensions(shot_path) == config.WINDOW_SIZE
+        assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+        assert "state=POST_RACE" in proc.stdout
+        assert shot_path.exists()
+        assert _read_png_dimensions(shot_path) == config.WINDOW_SIZE
 
 
 def test_shot_tanpa_frames_ditolak_cli() -> None:

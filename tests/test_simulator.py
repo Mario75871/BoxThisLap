@@ -206,3 +206,116 @@ def test_kontrol_interaktif_pit_dan_mode_mesin_saat_balapan() -> None:
     assert hasil.player_won
     assert hasil.player_time_s == pytest.approx(1232.66, abs=0.01)
     assert hasil.used_compounds == ("Soft", "Medium")
+
+
+def test_skrip_eksperimen_berjalan_dan_mencetak_angka_acuan() -> None:
+    """scripts/run_experiments.py berjalan bersih dan mencetak angka utama proposal."""
+    from pathlib import Path
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts" / "run_experiments.py")],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for angka in ("10.056000", "9.921000", "16.00x", "0.26875", "2.44375", "1232.66 s", "1227.20 s", "1234.97 s", "1243.40 s"):
+        assert angka in proc.stdout
+
+
+def test_jejak_perhitungan_lap_record_dan_pembanding_mode_santai() -> None:
+    """Setiap LapRecord menyimpan jejak Modul 6 & 8 konsisten dan evaluate_result menghitung pembanding Santai."""
+    plan = [StintSpec("Soft", 6, "Normal"), StintSpec("Medium", 9, "Normal")]
+    sim = RaceSimulator(mode_numerik=True, h=0.5, player_plan=plan, rival_preset="conservative")
+    while not sim.is_finished:
+        sim.step(1.0)
+
+    for rec in sim.player.history:
+        assert len(rec.lagrange_weights) == 4
+        assert sum(rec.lagrange_weights) == pytest.approx(1.0, abs=1e-12)
+        assert (rec.wear_plus_h - rec.wear_minus_h) / (2.0 * sim.h) == pytest.approx(rec.wear_rate, abs=1e-12)
+        assert rec.abs_error_rate == pytest.approx(abs(rec.wear_rate - rec.exact_rate), abs=1e-12)
+        assert rec.abs_error_rate <= 0.01
+        assert rec.base_lap_time_s + rec.engine_delta_s + rec.penalty_s == pytest.approx(rec.lap_time_s, abs=1e-12)
+
+    res = sim.evaluate_result()
+    assert res.player_pit_stops == 1
+    assert res.casual_comparison_time_s == pytest.approx(1227.20, abs=0.01)
+    assert res.numeric_impact_s == pytest.approx(5.46, abs=0.01)
+
+
+
+def test_ganti_mesin_dikunci_saat_di_pit_box() -> None:
+    """Mengubah mode mesin saat mobil di pit box ditolak agar tidak keluar pit."""
+    sim = RaceSimulator(mode_numerik=True, h=0.5)
+    sim.set_player_starting_compound("Soft")
+    sim.set_player_next_compound("Medium")
+    sim.set_player_engine_mode("Push")
+    assert sim.toggle_player_pit() is True
+
+    while sim.player.in_pit_timer <= 0.0:
+        sim.step(0.5)
+
+    timer_sebelum = sim.player.in_pit_timer
+    assert sim.set_player_engine_mode("Eco") is False
+    assert sim.player.engine_mode == "Push"
+    assert sim.player.lap_progress == 1.0
+    assert sim.player.in_pit_timer == pytest.approx(timer_sebelum, abs=1e-12)
+
+
+def test_pecah_ban_bersamaan_pit_tidak_ganti_kompon_atau_reset_ganda() -> None:
+    """Jika pit diminta tepat di lap pecah ban (lap 13 Soft), pit darurat tetap di kompon lama."""
+    plan = [StintSpec("Soft", 13, "Normal"), StintSpec("Medium", 2, "Normal")]
+    batch_car = simulate_plan(plan, mode_numerik=True, h=0.5)
+
+    sim = RaceSimulator(mode_numerik=True, h=0.5, player_plan=plan)
+    while not sim.is_finished:
+        sim.step(1.0)
+
+    for car in (batch_car, sim.player):
+        assert car.punctures == 1
+        assert car.used_compounds == {"Soft"}
+        assert car.history[12].puncture is True
+        assert car.history[12].tire_age == 1
+        assert car.history[13].compound == "Soft"
+        assert car.history[13].tire_age == 2
+
+
+def test_telemetri_live_saat_lap_pecah_ban_menampilkan_cliff() -> None:
+    """Selama lap 13 Soft berjalan, telemetri tetap menunjukkan keausan kritis (>=100%)."""
+    sim = RaceSimulator(
+        mode_numerik=True,
+        h=0.5,
+        player_plan=[StintSpec("Soft", 15, "Normal")],
+    )
+    while sim.player.current_lap < 13:
+        sim.step(1.0)
+    sim.step(1.0)  # Masuk ke tengah lap 13 sebelum pecah ban selesai
+
+    tel = sim.get_live_telemetry(sim.player)
+    assert tel.lap == 13
+    assert tel.wear_pct >= config.PUNCTURE_THRESHOLD
+    assert tel.tire_cliff_warning is True
+
+
+def test_live_gap_stabil_setelah_pemain_finis_lebih_dulu() -> None:
+    """Setelah pemain finis lebih dulu, live gap tidak menyusut ke 0 sebelum rival finis."""
+    sim = RaceSimulator(
+        mode_numerik=True,
+        h=0.5,
+        player_plan=[StintSpec("Soft", 6, "Normal"), StintSpec("Medium", 9, "Normal")],
+        rival_preset="conservative",
+    )
+    while not sim.player.finished:
+        sim.step(0.5)
+
+    assert not sim.rival.finished
+    gap_tengah = sim.get_live_gap_s()
+    assert gap_tengah == pytest.approx(-2.31, abs=0.02)
+
+    while not sim.is_finished:
+        sim.step(0.5)
+    assert sim.get_live_gap_s() == pytest.approx(gap_tengah, abs=1e-9)

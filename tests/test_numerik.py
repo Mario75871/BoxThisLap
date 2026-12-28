@@ -13,7 +13,14 @@ import sys
 import pytest
 
 import config
-from solvers.numerik import clamp_laju, keausan, laju_keausan, penalti_lagrange
+from solvers.numerik import (
+    bobot_lagrange,
+    clamp_laju,
+    keausan,
+    laju_keausan,
+    penalti_lagrange,
+    turunan_eksak_keausan,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -170,3 +177,16 @@ def test_clamp_laju_menolak_input_tidak_valid() -> None:
 
     with pytest.raises(ValueError):
         clamp_laju(5.0, batas=(14.0, 2.0))
+
+
+def test_turunan_eksak_dan_bobot_lagrange_fase6() -> None:
+    """Verifikasi turunan_eksak_keausan(8) = 9.912 dan bobot_lagrange(12) = [1/16, -5/16, 15/16, 5/16]."""
+    assert turunan_eksak_keausan(8.0, 3.0, 1.0) == pytest.approx(9.912, abs=1e-12)
+    bobot = bobot_lagrange(12.0)
+    assert bobot == pytest.approx((1 / 16, -5 / 16, 15 / 16, 5 / 16), abs=1e-12)
+    assert math.fsum(bobot) == pytest.approx(1.0, abs=1e-12)
+
+    with pytest.raises(ValueError):
+        turunan_eksak_keausan(8.0, 0.0, 1.0)
+    with pytest.raises(ValueError):
+        bobot_lagrange(math.nan)

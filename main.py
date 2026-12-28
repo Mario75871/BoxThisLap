@@ -53,6 +53,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=1,
         help="Kecepatan animasi awal: 1 (1x) atau 4 (4x).",
     )
+    parser.add_argument(
+        "--post-tab",
+        type=int,
+        choices=(0, 1),
+        default=0,
+        help="Tab awal layar POST_RACE: 0 (Ringkasan) atau 1 (Rincian Numerik).",
+    )
+    parser.add_argument(
+        "--rival",
+        choices=("conservative", "balanced", "aggressive"),
+        default="conservative",
+        help="Strategi Rival AI: 'conservative' (0-stop), 'balanced' (1-stop), atau 'aggressive' (1-stop).",
+    )
     return parser
 
 
@@ -76,6 +89,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode_numerik=(args.mode == "numerik"),
             autostart=args.autostart,
             fast_mode=(args.speed == 4),
+            initial_post_tab=args.post_tab,
+            rival_preset=args.rival,
         )
         frames = app.run(max_frames=args.frames, screenshot_path=args.shot)
         if args.frames > 0:

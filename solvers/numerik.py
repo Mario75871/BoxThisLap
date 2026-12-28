@@ -136,6 +136,67 @@ def clamp_laju(
     return r_val
 
 
+def turunan_eksak_keausan(u: float, c_k: float, m_e: float) -> float:
+    """Menghitung turunan eksak W'(u) = c_k * m_e * (1 + 0.036 * u^2) untuk acuan galat."""
+    u_val = _validasi_berhingga("u", u)
+    ck_val = _validasi_berhingga("c_k", c_k)
+    me_val = _validasi_berhingga("m_e", m_e)
+    if ck_val <= 0.0:
+        raise ValueError("Faktor kompon 'c_k' harus lebih besar dari 0.")
+    if me_val <= 0.0:
+        raise ValueError("Pengali mode mesin 'm_e' harus lebih besar dari 0.")
+
+    hasil = ck_val * me_val * (1.0 + 3.0 * CUBIC_WEAR_COEFF * (u_val ** 2))
+    if not math.isfinite(hasil):
+        raise ValueError("Hasil turunan eksak keausan tidak berhingga.")
+    return hasil
+
+
+def _validasi_titik_kalibrasi(
+    titik_kalibrasi: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    if len(titik_kalibrasi) < 2:
+        raise ValueError("Interpolasi Lagrange memerlukan minimal 2 titik kalibrasi.")
+    simpul: list[tuple[float, float]] = []
+    absis_terpakai: set[float] = set()
+    for idx, pasangan in enumerate(titik_kalibrasi):
+        if len(pasangan) != 2:
+            raise ValueError(f"Titik kalibrasi ke-{idx} harus berupa pasangan (r_i, dt_i).")
+        ri = _validasi_berhingga(f"titik_kalibrasi[{idx}][0]", pasangan[0])
+        dti = _validasi_berhingga(f"titik_kalibrasi[{idx}][1]", pasangan[1])
+        if ri in absis_terpakai:
+            raise ValueError(
+                f"Terdapat absis r_i duplikat ({ri}) pada titik kalibrasi; "
+                "penyebut polinomial Lagrange tidak boleh bernilai nol."
+            )
+        absis_terpakai.add(ri)
+        simpul.append((ri, dti))
+    return simpul
+
+
+def bobot_lagrange(
+    r: float,
+    titik_kalibrasi: Sequence[tuple[float, float]] = CALIBRATION_POINTS,
+) -> tuple[float, ...]:
+    """Mengembalikan bobot basis Lagrange (L_0(r), ..., L_{n-1}(r)) untuk titik kalibrasi."""
+    r_val = _validasi_berhingga("r", r)
+    simpul = _validasi_titik_kalibrasi(titik_kalibrasi)
+    n = len(simpul)
+
+    bobot: list[float] = []
+    for i in range(n):
+        ri = simpul[i][0]
+        basis = 1.0
+        for j in range(n):
+            if i == j:
+                continue
+            basis *= (r_val - simpul[j][0]) / (ri - simpul[j][0])
+        if not math.isfinite(basis):
+            raise ValueError("Bobot basis Lagrange tidak berhingga.")
+        bobot.append(basis)
+    return tuple(bobot)
+
+
 def penalti_lagrange(
     r: float,
     titik_kalibrasi: Sequence[tuple[float, float]] = CALIBRATION_POINTS,
@@ -157,41 +218,8 @@ def penalti_lagrange(
         ValueError: Jika jumlah titik < 2, terdapat r_i duplikat (penyebut nol),
             atau terdapat nilai tidak berhingga.
     """
-    r_val = _validasi_berhingga("r", r)
-    n = len(titik_kalibrasi)
-    if n < 2:
-        raise ValueError("Interpolasi Lagrange memerlukan minimal 2 titik kalibrasi.")
-
-    simpul: list[tuple[float, float]] = []
-    absis_terpakai: set[float] = set()
-    for idx, pasangan in enumerate(titik_kalibrasi):
-        if len(pasangan) != 2:
-            raise ValueError(f"Titik kalibrasi ke-{idx} harus berupa pasangan (r_i, dt_i).")
-        ri = _validasi_berhingga(f"titik_kalibrasi[{idx}][0]", pasangan[0])
-        dti = _validasi_berhingga(f"titik_kalibrasi[{idx}][1]", pasangan[1])
-        if ri in absis_terpakai:
-            raise ValueError(
-                f"Terdapat absis r_i duplikat ({ri}) pada titik kalibrasi; "
-                "penyebut polinomial Lagrange tidak boleh bernilai nol."
-            )
-        absis_terpakai.add(ri)
-        simpul.append((ri, dti))
-
-    suku: list[float] = []
-    for i in range(n):
-        ri, dti = simpul[i]
-        basis = 1.0
-        for j in range(n):
-            if i == j:
-                continue
-            rj = simpul[j][0]
-            penyebut = ri - rj
-            if penyebut == 0.0:
-                raise ValueError("Penyebut nol terdeteksi pada basis Lagrange.")
-            basis *= (r_val - rj) / penyebut
-        suku.append(dti * basis)
-
-    hasil = math.fsum(suku)
+    bobot = bobot_lagrange(r, titik_kalibrasi)
+    hasil = math.fsum(float(pasangan[1]) * w for pasangan, w in zip(titik_kalibrasi, bobot))
     if not math.isfinite(hasil):
         raise ValueError("Hasil interpolasi Lagrange tidak berhingga.")
     return hasil

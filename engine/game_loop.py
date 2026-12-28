@@ -2,23 +2,13 @@
 
 from __future__ import annotations
 
-from enum import Enum, auto
-
 import pygame
 
 import config
+from config import GameState
 from engine.renderer import GameRenderer
 from engine.simulator import RaceSimulator
 from engine.track import CircuitTrack
-
-
-class GameState(Enum):
-    """Status layar aktif pada state machine Box This Lap."""
-
-    PRE_RACE = auto()
-    RACING = auto()
-    PAUSED = auto()
-    POST_RACE = auto()
 
 
 class GameApp:
@@ -31,16 +21,26 @@ class GameApp:
         mode_numerik: bool = True,
         autostart: bool = False,
         fast_mode: bool = False,
+        initial_post_tab: int = 0,
+        rival_preset: str = "conservative",
     ) -> None:
         self.screen = screen
         self.clock = pygame.time.Clock()
         self.mode_numerik = bool(mode_numerik)
         self.fast_mode = bool(fast_mode)
+        self.rival_preset = rival_preset
         self.running = True
+        self._default_post_tab = 1 if initial_post_tab == 1 else 0
+        self.post_race_tab: int = self._default_post_tab
+        self.selected_lap_idx: int = 0
 
         self.track = CircuitTrack(config.LAYOUT["track_panel"])
         self.renderer = GameRenderer(screen, self.track)
-        self.sim = RaceSimulator(mode_numerik=self.mode_numerik, h=config.DEFAULT_H)
+        self.sim = RaceSimulator(
+            mode_numerik=self.mode_numerik,
+            h=config.DEFAULT_H,
+            rival_preset=self.rival_preset,
+        )
 
         self._state_stack: list[GameState] = [GameState.PRE_RACE]
         self._toast_message: str = ""
@@ -74,7 +74,14 @@ class GameApp:
         """Mengulang balapan dari awal (PRE_RACE) sambil menjaga preferensi kecepatan."""
         if mode_numerik is not None:
             self.mode_numerik = bool(mode_numerik)
-        self.sim = RaceSimulator(mode_numerik=self.mode_numerik, h=config.DEFAULT_H)
+        self.sim = RaceSimulator(
+            mode_numerik=self.mode_numerik,
+            h=config.DEFAULT_H,
+            rival_preset=self.rival_preset,
+        )
+        self.renderer.reset_fx()
+        self.post_race_tab = 0
+        self.selected_lap_idx = 0
         self._set_state(GameState.PRE_RACE)
         mode_label = "Numerik (2 Modul)" if self.mode_numerik else "Mode Santai"
         self._show_toast(f"Balapan direset • {mode_label}", duration=2.0)
@@ -104,6 +111,20 @@ class GameApp:
 
         if action_id == "switch_mode_restart":
             self.reset_race(mode_numerik=not self.mode_numerik)
+            return
+
+        if action_id == "post_tab_summary":
+            self.post_race_tab = 0
+            return
+
+        if action_id == "post_tab_math":
+            self.post_race_tab = 1
+            return
+
+        if action_id.startswith("select_lap_"):
+            idx = int(action_id.removeprefix("select_lap_"))
+            if 0 <= idx < len(self.sim.player.history):
+                self.selected_lap_idx = idx
             return
 
         if action_id == "toggle_pause":
@@ -147,8 +168,10 @@ class GameApp:
             }
             chosen = mode_map.get(action_id)
             if chosen and self.state in (GameState.PRE_RACE, GameState.RACING):
-                self.sim.set_player_engine_mode(chosen)
-                self._show_toast(f"Mode mesin: {chosen}", duration=1.4)
+                if self.sim.set_player_engine_mode(chosen):
+                    self._show_toast(f"Mode mesin: {chosen}", duration=1.4)
+                else:
+                    self._show_toast("Sedang di pit box — ubah mesin setelah keluar pit.", duration=1.6)
             return
 
         if action_id.startswith("compound_"):
@@ -174,6 +197,19 @@ class GameApp:
                 self._show_toast(f"Kompon pit berikutnya: {chosen}", duration=1.4)
             return
 
+        if action_id.startswith("rival_"):
+            preset = action_id.removeprefix("rival_")
+            preset_labels = {
+                "conservative": "Konservatif (Hard 15 lap, 0-Stop)",
+                "balanced": "Seimbang (Med 8 -> Pit -> Soft 7)",
+                "aggressive": "Agresif (Soft 5 Push -> Pit -> Med 10)",
+            }
+            if preset in preset_labels and self.state == GameState.PRE_RACE:
+                self.rival_preset = preset
+                self.sim.set_rival_preset(preset)
+                self._show_toast(f"Rival AI: {preset_labels[preset]}", duration=1.8)
+            return
+
         if action_id == "toggle_pit":
             if self.state == GameState.RACING:
                 aktif = self.sim.toggle_player_pit()
@@ -182,6 +218,8 @@ class GameApp:
                         f"BOX THIS LAP! Ganti ke {self.sim.player.next_compound} (+20.0 s)",
                         duration=2.0,
                     )
+                elif self.sim.player.in_pit_timer > 0.0:
+                    self._show_toast("Sedang di pit box — tidak bisa dibatalkan.", duration=1.6)
                 elif self.sim.player.current_lap >= self.sim.total_laps:
                     self._show_toast("Lap terakhir — pit stop tidak tersedia.", duration=1.6)
                 else:
@@ -236,6 +274,17 @@ class GameApp:
             self._dispatch_action("compound_hard")
         elif key == pygame.K_b:
             self._dispatch_action("toggle_pit")
+        elif key == pygame.K_v and self.state == GameState.PRE_RACE:
+            order = ("conservative", "balanced", "aggressive")
+            next_idx = (order.index(self.rival_preset) + 1) % len(order)
+            self._dispatch_action(f"rival_{order[next_idx]}")
+        elif key == pygame.K_TAB and self.state == GameState.POST_RACE:
+            self.post_race_tab = 1 - self.post_race_tab
+        elif key == pygame.K_UP and self.state == GameState.POST_RACE and self.post_race_tab == 1:
+            self.selected_lap_idx = max(0, self.selected_lap_idx - 1)
+        elif key == pygame.K_DOWN and self.state == GameState.POST_RACE and self.post_race_tab == 1:
+            max_idx = max(0, len(self.sim.player.history) - 1)
+            self.selected_lap_idx = min(max_idx, self.selected_lap_idx + 1)
 
     # ------------------------------------------------------------------
     # Update & Main Loop
@@ -260,7 +309,11 @@ class GameApp:
                 )
 
             if self.sim.is_finished:
+                self.post_race_tab = self._default_post_tab
+                self.selected_lap_idx = 0
                 self._set_state(GameState.POST_RACE)
+
+        self.renderer.update_fx(dt, self.sim, self.state)
 
     def run(self, *, max_frames: int = 0, screenshot_path: str | None = None) -> int:
         """Menjalankan loop utama Pygame hingga keluar atau mencapai max_frames."""
@@ -284,6 +337,8 @@ class GameApp:
                 mouse_pos=mouse_pos,
                 fps=fps,
                 status_toast=self._toast_message,
+                post_race_tab=self.post_race_tab,
+                selected_lap_idx=self.selected_lap_idx,
             )
             pygame.display.flip()
 

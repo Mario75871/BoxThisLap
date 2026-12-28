@@ -16,7 +16,14 @@ from dataclasses import dataclass, field
 import math
 
 import config
-from solvers.numerik import clamp_laju, keausan, laju_keausan, penalti_lagrange
+from solvers.numerik import (
+    bobot_lagrange,
+    clamp_laju,
+    keausan,
+    laju_keausan,
+    penalti_lagrange,
+    turunan_eksak_keausan,
+)
 
 
 @dataclass(frozen=True)
@@ -38,7 +45,7 @@ class StintSpec:
 
 @dataclass(frozen=True)
 class LapRecord:
-    """Catatan hasil numerik terkunci untuk satu lap yang telah diselesaikan."""
+    """Catatan hasil numerik terkunci beserta jejak langkah perhitungan satu lap."""
 
     lap: int
     compound: str
@@ -51,6 +58,14 @@ class LapRecord:
     pit_s: float
     puncture: bool
     cumulative_time_s: float
+    wear_minus_h: float = 0.0
+    wear_plus_h: float = 0.0
+    exact_rate: float = 0.0
+    abs_error_rate: float = 0.0
+    clamped_rate: float = 0.0
+    lagrange_weights: tuple[float, ...] = ()
+    base_lap_time_s: float = 0.0
+    engine_delta_s: float = 0.0
 
     @property
     def total_lap_time_s(self) -> float:
@@ -72,6 +87,9 @@ class RaceResult:
     player_punctures: int
     rival_punctures: int
     reason: str
+    player_pit_stops: int = 0
+    casual_comparison_time_s: float = 0.0
+    numeric_impact_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -195,9 +213,15 @@ def compute_lap_outcome(
         wear_pct = raw_wear
         pit_s = config.PIT_STOP_TIME if (pit_at_end and lap < total_laps) else 0.0
 
-    wear_rate = laju_keausan(float(effective_age), comp_spec.c_k, mode_spec.m_e, h=h)
+    u_eff = float(effective_age)
+    wear_minus_h = keausan(u_eff - h, comp_spec.c_k, mode_spec.m_e)
+    wear_plus_h = keausan(u_eff + h, comp_spec.c_k, mode_spec.m_e)
+    wear_rate = laju_keausan(u_eff, comp_spec.c_k, mode_spec.m_e, h=h)
+    exact_rate = turunan_eksak_keausan(u_eff, comp_spec.c_k, mode_spec.m_e)
+    abs_error_rate = abs(wear_rate - exact_rate)
+    clamped_rate = clamp_laju(wear_rate, config.RATE_CLAMP_BOUNDS)
+    lagrange_weights = bobot_lagrange(clamped_rate, config.CALIBRATION_POINTS)
     if mode_numerik:
-        clamped_rate = clamp_laju(wear_rate, config.RATE_CLAMP_BOUNDS)
         penalty_s = penalti_lagrange(clamped_rate, config.CALIBRATION_POINTS)
     else:
         penalty_s = 0.0
@@ -217,6 +241,14 @@ def compute_lap_outcome(
         pit_s=pit_s,
         puncture=puncture,
         cumulative_time_s=cumulative_time_s,
+        wear_minus_h=wear_minus_h,
+        wear_plus_h=wear_plus_h,
+        exact_rate=exact_rate,
+        abs_error_rate=abs_error_rate,
+        clamped_rate=clamped_rate,
+        lagrange_weights=lagrange_weights,
+        base_lap_time_s=comp_spec.base_lap_time,
+        engine_delta_s=mode_spec.lap_time_delta,
     )
 
 
@@ -250,6 +282,33 @@ def _expand_stint_plan(
             lap_cursor += 1
 
     return plan[0].compound, schedule
+
+
+def _apply_lap_record(
+    car: CarState,
+    record: LapRecord,
+    *,
+    pit_at_end: bool,
+    next_compound: str,
+) -> None:
+    """Menerapkan hasil lap terkunci ke CarState (dipakai batch & real-time)."""
+    car.history.append(record)
+    car.total_time_s = record.cumulative_time_s
+    if record.puncture:
+        car.punctures += 1
+
+    # Pit normal hanya berlaku jika tidak terjadi pit darurat pecah ban di lap ini
+    if pit_at_end and not record.puncture:
+        car.compound = next_compound
+        car.used_compounds.add(next_compound)
+        car.tire_age = 0
+        car.wear_pct = 0.0
+        car.pit_requested = False
+    else:
+        car.tire_age = record.tire_age
+        car.wear_pct = record.wear_pct
+        if record.puncture:
+            car.pit_requested = False
 
 
 def simulate_plan(
@@ -288,20 +347,12 @@ def simulate_plan(
             cumulative_before_s=car.total_time_s,
             total_laps=total_laps,
         )
-        car.history.append(record)
-        car.total_time_s = record.cumulative_time_s
-        if record.puncture:
-            car.punctures += 1
-
-        if pit_at_end and lap < total_laps:
-            car.compound = next_comp
-            car.used_compounds.add(next_comp)
-            car.tire_age = 0
-            car.wear_pct = 0.0
-            car.pit_requested = False
-        else:
-            car.tire_age = record.tire_age
-            car.wear_pct = record.wear_pct
+        _apply_lap_record(
+            car,
+            record,
+            pit_at_end=(pit_at_end and lap < total_laps),
+            next_compound=next_comp,
+        )
 
     car.current_lap = total_laps
     car.lap_progress = 1.0
@@ -406,6 +457,28 @@ class RaceSimulator:
         self._refresh_current_lap_targets(self.rival, preserve_progress=False)
         return True
 
+    def set_rival_preset(self, rival_preset: str) -> bool:
+        """Mengganti strategi Rival AI sebelum balapan dimulai."""
+        if rival_preset not in RIVAL_PRESETS:
+            raise ValueError(f"Preset rival tidak dikenal: {rival_preset!r}.")
+        if self.has_started:
+            return False
+        self.rival_preset = rival_preset
+        rival_start_comp, self._rival_schedule = _expand_stint_plan(
+            RIVAL_PRESETS[rival_preset], total_laps=self.total_laps
+        )
+        rival_mode_1, rival_pit_1, rival_next_1 = self._rival_schedule[1]
+        self.rival = CarState(
+            name="Rival AI",
+            compound=rival_start_comp,
+            next_compound=rival_next_1,
+            engine_mode=rival_mode_1,
+            pit_requested=rival_pit_1,
+            used_compounds={rival_start_comp},
+        )
+        self._refresh_current_lap_targets(self.rival, preserve_progress=False)
+        return True
+
     def set_player_starting_compound(self, compound: str) -> bool:
         """Memilih kompon ban start pemain sebelum balapan dimulai."""
         if compound not in config.COMPOUNDS:
@@ -423,14 +496,15 @@ class RaceSimulator:
             raise ValueError(f"Kompon tidak dikenal: {compound!r}.")
         self.player.next_compound = compound
 
-    def set_player_engine_mode(self, engine_mode: str) -> None:
-        """Mengganti mode mesin pemain secara langsung (Eco / Normal / Push)."""
+    def set_player_engine_mode(self, engine_mode: str) -> bool:
+        """Mengganti mode mesin pemain (dikunci sementara saat sedang di pit box)."""
         if engine_mode not in config.ENGINE_MODES:
             raise ValueError(f"Mode mesin tidak dikenal: {engine_mode!r}.")
-        if self.player.finished:
-            return
+        if self.player.finished or self.player._pit_locked:
+            return False
         self.player.engine_mode = engine_mode
         self._refresh_current_lap_targets(self.player, preserve_progress=True)
+        return True
 
     def toggle_player_pit(self) -> bool:
         """Menjadwalkan atau membatalkan BOX THIS LAP (+20,0 s) pada lap berjalan."""
@@ -543,20 +617,12 @@ class RaceSimulator:
             cumulative_before_s=car.total_time_s,
             total_laps=self.total_laps,
         )
-        car.history.append(record)
-        car.total_time_s = record.cumulative_time_s
-        if record.puncture:
-            car.punctures += 1
-
-        if pit_at_end:
-            car.compound = car.next_compound
-            car.used_compounds.add(car.compound)
-            car.tire_age = 0
-            car.wear_pct = 0.0
-            car.pit_requested = False
-        else:
-            car.tire_age = record.tire_age
-            car.wear_pct = record.wear_pct
+        _apply_lap_record(
+            car,
+            record,
+            pit_at_end=pit_at_end,
+            next_compound=car.next_compound,
+        )
 
         car._lap_elapsed_s = 0.0
         car.in_pit_timer = 0.0
@@ -608,7 +674,21 @@ class RaceSimulator:
         preview = self._preview_current_lap(target)
         # Tampilkan umur ban & keausan berjalan pada stint ini
         shown_age = target.tire_age + 1 if self.has_started else target.tire_age
-        if self.has_started:
+        if self.has_started and preview.puncture:
+            # Sebelum lap pecah ban selesai, tampilkan keausan kritis aktual (bukan ban baru 3%)
+            comp_spec = config.COMPOUNDS[target.compound]
+            mode_spec = config.ENGINE_MODES[target.engine_mode]
+            shown_wear = keausan(float(shown_age), comp_spec.c_k, mode_spec.m_e)
+            shown_rate = laju_keausan(float(shown_age), comp_spec.c_k, mode_spec.m_e, h=self.h)
+            shown_penalty = (
+                penalti_lagrange(
+                    clamp_laju(shown_rate, config.RATE_CLAMP_BOUNDS),
+                    config.CALIBRATION_POINTS,
+                )
+                if self.mode_numerik
+                else 0.0
+            )
+        elif self.has_started:
             shown_wear = preview.wear_pct
             shown_rate = preview.wear_rate
             shown_penalty = preview.penalty_s
@@ -641,17 +721,24 @@ class RaceSimulator:
         if self.is_finished:
             return self.player.total_time_s - self.rival.total_time_s
 
-        player_progress_laps = len(self.player.history) + (
-            0.0 if self.player.finished else self.player.lap_progress
-        )
-        rival_progress_laps = len(self.rival.history) + (
-            0.0 if self.rival.finished else self.rival.lap_progress
-        )
-        ref_lap_time = (
-            self.player._current_driving_time_s
-            if self.player._current_driving_time_s > 0.0
-            else config.COMPOUNDS[self.player.compound].base_lap_time
-        )
+        ref_lap_time = config.COMPOUNDS["Medium"].base_lap_time
+        if self.player.finished:
+            est_rival = (
+                self.rival.total_time_s
+                + self.rival.current_lap_target_time
+                + (self.total_laps - self.rival.current_lap) * ref_lap_time
+            )
+            return self.player.total_time_s - est_rival
+        if self.rival.finished:
+            est_player = (
+                self.player.total_time_s
+                + self.player.current_lap_target_time
+                + (self.total_laps - self.player.current_lap) * ref_lap_time
+            )
+            return est_player - self.rival.total_time_s
+
+        player_progress_laps = len(self.player.history) + self.player.lap_progress
+        rival_progress_laps = len(self.rival.history) + self.rival.lap_progress
         # Semakin jauh progres pemain, semakin negatif gap (di depan rival)
         return (rival_progress_laps - player_progress_laps) * ref_lap_time
 
@@ -664,6 +751,13 @@ class RaceSimulator:
             comp for comp in config.COMPOUND_ORDER if comp in self.player.used_compounds
         )
         compound_rule_met = len(self.player.used_compounds) >= config.MIN_COMPOUNDS_REQUIRED
+        player_pit_stops = sum(
+            1 for rec in self.player.history if rec.pit_s > 0.0 and not rec.puncture
+        )
+        casual_comparison_time_s = sum(
+            rec.base_lap_time_s + rec.engine_delta_s + rec.pit_s for rec in self.player.history
+        )
+        numeric_impact_s = player_time - casual_comparison_time_s
 
         if not self.is_finished:
             return RaceResult(
@@ -677,6 +771,9 @@ class RaceSimulator:
                 player_punctures=self.player.punctures,
                 rival_punctures=self.rival.punctures,
                 reason="Balapan masih berlangsung.",
+                player_pit_stops=player_pit_stops,
+                casual_comparison_time_s=casual_comparison_time_s,
+                numeric_impact_s=numeric_impact_s,
             )
 
         faster_than_rival = player_time < rival_time
@@ -706,4 +803,7 @@ class RaceSimulator:
             player_punctures=self.player.punctures,
             rival_punctures=self.rival.punctures,
             reason=reason,
+            player_pit_stops=player_pit_stops,
+            casual_comparison_time_s=casual_comparison_time_s,
+            numeric_impact_s=numeric_impact_s,
         )
