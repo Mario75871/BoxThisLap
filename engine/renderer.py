@@ -25,6 +25,7 @@ import config
 from config import GameState
 from engine.simulator import CarState, LapRecord, LiveTelemetry, RaceSimulator
 from engine.track import CircuitTrack
+from solvers.numerik import clamp_laju, penalti_lagrange
 
 
 class TextCache:
@@ -35,6 +36,7 @@ class TextCache:
         ui_family = "segoeui,dejavusans,arial"
         mono_family = "consolas,dejavusansmono,couriernew"
         self._fonts: dict[str, pygame.font.Font] = {
+            "ui_micro": pygame.font.SysFont(ui_family, 11),
             "ui_xxs": pygame.font.SysFont(ui_family, 12, bold=True),
             "ui_xs": pygame.font.SysFont(ui_family, 13),
             "ui_xs_b": pygame.font.SysFont(ui_family, 13, bold=True),
@@ -44,6 +46,7 @@ class TextCache:
             "ui_md_b": pygame.font.SysFont(ui_family, config.FONT_SIZES["body"], bold=True),
             "ui_sub": pygame.font.SysFont(ui_family, config.FONT_SIZES["subtitle"], bold=True),
             "ui_title": pygame.font.SysFont(ui_family, config.FONT_SIZES["title"], bold=True),
+            "ui_hero": pygame.font.SysFont(ui_family, config.FONT_SIZES["hero"] + 6, bold=True),
             "mono_xxs": pygame.font.SysFont(mono_family, 12, bold=True),
             "mono_xs": pygame.font.SysFont(mono_family, 13),
             "mono_xs_b": pygame.font.SysFont(mono_family, 13, bold=True),
@@ -85,6 +88,7 @@ class UIButton:
     font_key: str = "ui_sm_b"
     dot_color: tuple[int, int, int] | None = None
     solid_when_active: bool = False
+    sublabel: str = ""
 
 
 @dataclass
@@ -127,6 +131,8 @@ class GameRenderer:
         self._puncture_flash: float = 0.0
 
         self._track_surface = self._prerender_track_surface()
+        self._track_overpass = self._prerender_track_overpass()
+        self._menu_scrim = self._prerender_menu_scrim()
         self._dim_overlay = pygame.Surface(config.WINDOW_SIZE, pygame.SRCALPHA)
         self._dim_overlay.fill((*config.COLORS["overlay_bg"], 188))
 
@@ -138,6 +144,13 @@ class GameRenderer:
 
         # Surface kecil reuse untuk arsir area grafik keausan
         self._chart_fill_surf = pygame.Surface(self._chart_rect.size, pygame.SRCALPHA)
+
+        # Precompute 49 titik kurva polinomial Lagrange Modul 8 (r in [2, 14]) sekali saat start
+        r_lo, r_hi = config.RATE_CLAMP_BOUNDS
+        self._lagrange_curve: list[tuple[float, float]] = [
+            (r_lo + (i / 48.0) * (r_hi - r_lo), penalti_lagrange(r_lo + (i / 48.0) * (r_hi - r_lo)))
+            for i in range(49)
+        ]
 
     # ------------------------------------------------------------------
     # Pembaruan Efek Visual Ringan (Dipanggil 1x per frame dari GameApp)
@@ -223,49 +236,66 @@ class GameRenderer:
         self._particles.append(_TrackParticle(x, y, vx, vy, life, life, radius, color))
 
     # ------------------------------------------------------------------
-    # Pre-render Sirkuit Nusantara 2D Imersif (1x saat inisialisasi)
+    # Pre-render Sirkuit Nusantara 2.5D Sunlit Diorama (1x saat start)
     # ------------------------------------------------------------------
     def _prerender_track_surface(self) -> pygame.Surface:
-        """Menggambar lingkungan Sirkuit Nusantara lengkap ke satu Surface statis."""
+        """Menggambar lingkungan Sirkuit Nusantara bergaya diorama siang hari 2.5D."""
         c = config.COLORS
         w, h = self._track_rect.size
         surf = pygame.Surface((w, h)).convert()
         surf.fill(c["track_grass"])
 
-        # 1. Pola rumput bergaris halus (mowed motorsport turf)
-        stripe_w = 28
+        # 1. Pola rumput bergaris siang hari + tekstur bintik organik deterministik
+        stripe_w = 26
         for sx in range(0, w, stripe_w * 2):
             pygame.draw.rect(surf, c["track_grass_stripe"], (sx, 0, stripe_w, h))
+        for gy in range(8, h, 14):
+            offset = (gy // 14) % 3 * 7
+            for gx in range(8 + offset, w, 23):
+                surf.fill(c["track_grass_speckle"], (gx, gy, 2, 2))
 
-        # 2. Kontur topografi infield redup (kedalaman tanpa distraksi)
+        # Kontur topografi infield tipis
         for rx, ry, rw, rh in (
             (178, 152, 464, 156),
-            (226, 174, 368, 112),
-            (282, 196, 256, 68),
+            (236, 178, 348, 102),
         ):
             pygame.draw.ellipse(surf, c["track_contour"], (rx, ry, rw, rh), width=1)
+
+        # Surface bayangan terpadu (arah matahari kiri-atas -> bayangan jatuh kanan-bawah)
+        shadow_layer = pygame.Surface((w, h), pygame.SRCALPHA)
+        sh_col = (*c["diorama_shadow"], 108)
 
         pts = [(p.x, p.y) for p in self.track.points]
         pit_pts = [(p.x, p.y) for p in self.track.pit_points]
         n = len(self.track.points)
 
-        # 3. Gravel traps di luar tikungan pengereman berat (T1–T2, T3, T7, T9)
+        # 2. Gravel traps hangat di luar tikungan pengereman berat
         for start_f, end_f, side, depth in self.track.GRAVEL_ZONES:
             poly = self.track.build_gravel_polygon(start_f, end_f, side, depth)
             if len(poly) >= 3:
                 pygame.draw.polygon(surf, c["track_gravel"], poly)
                 pygame.draw.polygon(surf, c["track_gravel_edge"], poly, width=1)
-                # Tekstur butir gravel deterministik (pre-baked sekali)
                 for idx in range(0, len(poly) // 2, 2):
                     ax, ay = poly[idx]
                     bx, by = poly[len(poly) - 1 - idx]
-                    mx = int((ax + bx) * 0.5)
-                    my = int((ay + by) * 0.5)
-                    surf.fill(c["track_gravel_edge"], (mx, my, 2, 2))
+                    surf.fill(c["track_gravel_edge"], (int((ax + bx) * 0.5), int((ay + by) * 0.5), 2, 2))
 
-        # 4. Lapisan runoff & bahu lintasan
-        self._draw_closed_ribbon(surf, pts, c["track_runoff"], self.track.track_width + 18)
+        # 3. Strip runoff terakota hangat (khas diorama C4D) & bahu lintasan
+        self._draw_closed_ribbon(surf, pts, c["track_runoff"], self.track.track_width + 20)
         self._draw_closed_ribbon(surf, pts, c["track_border"], self.track.track_width + 10)
+
+        # 4. Dinding ban (tire barriers) sepanjang tepi luar tikungan & apex dalam
+        for start_f, end_f, side in self.track.TIRE_WALL_SEGMENTS:
+            i0 = int(start_f * n)
+            i1 = int(end_f * n)
+            wall_off = self.track.track_width * 0.5 + 11.5
+            for idx in range(i0, i1 + 1, 2):
+                p = self.track.points[idx % n]
+                nrm = self.track.normals[idx % n]
+                tp = p + nrm * (side * wall_off)
+                pygame.draw.circle(shadow_layer, sh_col, (int(tp.x + 3), int(tp.y + 4)), 4)
+                pygame.draw.circle(surf, c["tire_wall_base"], (int(tp.x), int(tp.y)), 4)
+                pygame.draw.circle(surf, c["tire_wall_rim"], (int(tp.x - 1), int(tp.y - 1)), 1)
 
         # 5. Kerb merah-putih FIA di tikungan
         for start_f, end_f in self.track.KERB_SEGMENTS:
@@ -283,53 +313,53 @@ class GameRenderer:
                     b = p_b + n_b * (offset * side)
                     pygame.draw.line(surf, kerb_col, (a.x, a.y), (b.x, b.y), 4)
 
-        # 6. Kompleks Pit Lane & Bangunan Garasi Pit
-        # Deretan garasi pit di sisi utara pit lane (y = 266..294)
-        garage_rect = pygame.Rect(298, 266, 264, 28)
-        pygame.draw.rect(surf, c["shadow"], garage_rect.move(2, 3), border_radius=3)
-        pygame.draw.rect(surf, c["track_garage"], garage_rect, border_radius=3)
-        pygame.draw.rect(surf, c["track_garage_roof"], (300, 268, 260, 10), border_radius=2)
-        pygame.draw.rect(surf, c["panel_border"], garage_rect, width=1, border_radius=3)
-        for bay in range(1, 6):
-            bx = garage_rect.x + bay * 44
-            pygame.draw.line(surf, c["panel_border"], (bx, garage_rect.y + 10), (bx, garage_rect.bottom), 1)
-        # Menara Race Control di atas pit box
-        tower = pygame.Rect(416, 256, 28, 12)
-        pygame.draw.rect(surf, c["track_garage_roof"], tower, border_radius=2)
-        pygame.draw.rect(surf, c["accent_racing"], (416, 256, 28, 2))
-
-        # Jalur aspal pit lane
+        # 6. Jalur Pit Lane & Garasi Pit beratap putih
         pygame.draw.lines(surf, c["track_border"], False, pit_pts, 20)
         pygame.draw.lines(surf, c["track_pit_lane"], False, pit_pts, 14)
 
+        garage_rect = pygame.Rect(298, 266, 264, 28)
+        pygame.draw.rect(shadow_layer, sh_col, garage_rect.move(7, 9), border_radius=3)
+
         # Tembok pit wall pemisah pit lane dan lurus utama
+        pygame.draw.line(shadow_layer, sh_col, (298, 342), (564, 342), 4)
         pygame.draw.line(surf, c["track_pit_wall"], (296, 339), (562, 339), 4)
         pygame.draw.line(surf, c["accent_racing"], (404, 339), (456, 339), 2)
 
-        # Kotak Pit Box dengan marka sudut taktis
+        # Kotak Pit Box
         pb = self.track.pit_box_pos
         pit_box = pygame.Rect(int(pb.x - 28), int(pb.y - 9), 56, 18)
         pygame.draw.rect(surf, c["pit_box_fill"], pit_box, border_radius=2)
         pygame.draw.rect(surf, c["accent_amber"], pit_box, width=1, border_radius=2)
-        # Marka garis berhenti roda depan pit box
         pygame.draw.line(
             surf, c["accent_amber"], (pit_box.right - 6, pit_box.top - 2), (pit_box.right - 6, pit_box.bottom + 2), 2
         )
 
-        # 7. Aspal utama lintasan + garis batas putih + rubbered racing line
+        # 7. Aspal utama berdimensi (base + glossy center sheen + rubbered groove + white edge lines)
         self._draw_closed_ribbon(surf, pts, c["track_asphalt"], self.track.track_width)
+        pygame.draw.lines(surf, c["track_asphalt_sheen"], True, pts, 18)
+        pygame.draw.lines(surf, c["track_racing_line"], True, pts, 8)
 
-        # Garis batas putih tipis di kedua tepi lintasan
         edge_off = self.track.track_width * 0.5 - 2.0
         inner_edge = [(self.track.points[i] - self.track.normals[i] * edge_off) for i in range(n)]
         outer_edge = [(self.track.points[i] + self.track.normals[i] * edge_off) for i in range(n)]
         pygame.draw.lines(surf, c["track_white_line"], True, [(p.x, p.y) for p in inner_edge], 1)
         pygame.draw.lines(surf, c["track_white_line"], True, [(p.x, p.y) for p in outer_edge], 1)
 
-        # Rubbered racing line (jalur ban lebih gelap di alur balap)
-        pygame.draw.lines(surf, c["track_racing_line"], True, pts, 9)
+        # Bayangan jembatan ban di atas aspal back straight
+        b_pos, b_head = self.track.sample_position_and_heading(self.track.BRIDGE_PROGRESS, world_space=False)
+        b_tan = pygame.Vector2(math.cos(b_head), math.sin(b_head))
+        b_nrm = pygame.Vector2(-b_tan.y, b_tan.x)
+        half_span = self.track.track_width * 0.5 + 8.0
+        sh_shift = pygame.Vector2(9.0, 11.0)
+        bridge_sh = [
+            b_pos + sh_shift - b_nrm * half_span - b_tan * 11.0,
+            b_pos + sh_shift + b_nrm * half_span - b_tan * 11.0,
+            b_pos + sh_shift + b_nrm * half_span + b_tan * 11.0,
+            b_pos + sh_shift - b_nrm * half_span + b_tan * 11.0,
+        ]
+        pygame.draw.polygon(shadow_layer, (*c["shadow"], 125), [(v.x, v.y) for v in bridge_sh])
 
-        # 8. Kotak Starting Grid (6 slot bergantian di belakang Start/Finish)
+        # 8. Kotak Starting Grid (6 slot bergantian)
         for slot in range(1, 7):
             gx = int(self.track.start_pos.x - 22 - slot * 22)
             gy = int(self.track.start_pos.y + (-7 if slot % 2 == 1 else 7))
@@ -337,7 +367,7 @@ class GameRenderer:
             pygame.draw.line(surf, c["track_grid_box"], (gx, gy - 4), (gx - 9, gy - 4), 1)
             pygame.draw.line(surf, c["track_grid_box"], (gx, gy + 4), (gx - 9, gy + 4), 1)
 
-        # 9. Marka batas Sektor 1 / 2 / 3 pada bahu lintasan
+        # 9. Marka batas Sektor 2 / 3
         sector_cols = (c["track_sector_1"], c["track_sector_2"], c["track_sector_3"])
         for idx_s, frac in enumerate(self.track.SECTOR_SPLITS):
             if idx_s == 0:
@@ -346,13 +376,10 @@ class GameRenderer:
             sp_s = self.track.points[s_idx]
             sn_s = self.track.normals[s_idx]
             p_a = sp_s - sn_s * (self.track.track_width * 0.5 + 1.0)
-            p_b = sp_s + sn_s * (self.track.track_width * 0.5 + 5.0)
+            p_b = sp_s + sn_s * (self.track.track_width * 0.5 + 6.0)
             pygame.draw.line(surf, sector_cols[idx_s], (p_a.x, p_a.y), (p_b.x, p_b.y), 2)
-            slbl = self.text.render("mono_xxs", f"S{idx_s + 1}", sector_cols[idx_s])
-            tp = sp_s + sn_s * (self.track.track_width * 0.5 + 16.0)
-            surf.blit(slbl, (int(tp.x - slbl.get_width() // 2), int(tp.y - slbl.get_height() // 2)))
 
-        # 10. Garis Start / Finish kotak-kotak
+        # 10. Garis Start / Finish kotak-kotak + panah arah
         sp = self.track.start_pos
         sn = self.track.start_normal
         st = self.track.start_tangent
@@ -373,7 +400,6 @@ class GameRenderer:
                 sq_col = c["kerb_white"] if (row + col) % 2 == 0 else c["car_cockpit"]
                 pygame.draw.polygon(surf, sq_col, [(v.x, v.y) for v in poly])
 
-        # Panah arah lintasan di kanan garis start
         arrow_base = sp + st * 18
         arrow_tip = sp + st * 38
         pygame.draw.line(
@@ -387,36 +413,207 @@ class GameRenderer:
             [(arrow_tip.x, arrow_tip.y), (left_wing.x, left_wing.y), (right_wing.x, right_wing.y)],
         )
 
-        # 11. Label tikungan T1–T9 halus di luar lintasan
+        # 11. Kumpulkan bayangan properti 2.5D lalu blit 1x di bawah objek
+        for gx, gy, gw, gh, _ in self.track.GRANDSTANDS:
+            pygame.draw.rect(shadow_layer, sh_col, (gx + 7, gy + 8, gw, gh), border_radius=4)
+        for bx, by, br in self.track.BOULDERS:
+            pygame.draw.circle(shadow_layer, sh_col, (int(bx + 4), int(by + 5)), int(br))
+        for tx, ty, tr in self.track.PINE_TREES:
+            pygame.draw.ellipse(
+                shadow_layer,
+                sh_col,
+                (int(tx - tr * 0.4 + 6), int(ty - tr * 0.5 + 8), int(tr * 1.9), int(tr * 1.5)),
+            )
+        for bbx, bby, _, _ in self.track.BILLBOARDS:
+            pygame.draw.rect(shadow_layer, sh_col, (bbx + 5, bby + 8, 36, 14), border_radius=2)
+
+        surf.blit(shadow_layer, (0, 0))
+
+        # 12. Bangunan Garasi Pit & Menara Race Control (atap putih sunlit)
+        pygame.draw.rect(surf, c["track_garage"], garage_rect, border_radius=3)
+        pygame.draw.rect(surf, c["track_garage_roof"], (300, 268, 260, 12), border_radius=2)
+        pygame.draw.rect(surf, c["panel_border"], garage_rect, width=1, border_radius=3)
+        for bay in range(1, 6):
+            bx = garage_rect.x + bay * 44
+            pygame.draw.line(surf, c["panel_border"], (bx, garage_rect.y + 12), (bx, garage_rect.bottom), 1)
+        tower = pygame.Rect(416, 256, 28, 12)
+        pygame.draw.rect(surf, c["track_garage_roof"], tower, border_radius=2)
+        pygame.draw.rect(surf, c["accent_racing"], (416, 256, 28, 3))
+
+        # 13. Tribun Penonton 2.5D (bangku + titik penonton + atap kanopi putih)
+        crowd_cols = (c["accent_racing"], c["accent_amber"], c["accent_cyan"], c["kerb_white"])
+        for gx, gy, gw, gh, orient in self.track.GRANDSTANDS:
+            pygame.draw.rect(surf, c["grandstand_tier"], (gx, gy, gw, gh), border_radius=3)
+            if orient == "horizontal_north":
+                # Baris penonton di sisi utara (menghadap lintasan)
+                for row_i in range(2):
+                    for col_i in range(gx + 6, gx + gw - 6, 6):
+                        cc = crowd_cols[(col_i + row_i) % len(crowd_cols)]
+                        surf.fill(cc, (col_i, gy + 3 + row_i * 4, 3, 2))
+                # Kanopi atap putih di sisi selatan dengan garis rangka
+                roof = pygame.Rect(gx - 2, gy + gh // 2 - 1, gw + 4, gh // 2 + 2)
+                pygame.draw.rect(surf, c["grandstand_roof"], roof, border_radius=3)
+                for rib in range(gx + 14, gx + gw, 18):
+                    pygame.draw.line(surf, c["track_border"], (rib, roof.top + 1), (rib, roof.bottom - 1), 1)
+            else:
+                # Tribun vertikal di luar T1–T2 (penonton di sisi barat, atap putih di timur)
+                for col_i in range(2):
+                    for row_i in range(gy + 6, gy + gh - 6, 6):
+                        cc = crowd_cols[(row_i + col_i) % len(crowd_cols)]
+                        surf.fill(cc, (gx + 3 + col_i * 4, row_i, 2, 3))
+                roof = pygame.Rect(gx + gw // 2 - 1, gy - 2, gw // 2 + 2, gh + 4)
+                pygame.draw.rect(surf, c["grandstand_roof"], roof, border_radius=3)
+                for rib in range(gy + 14, gy + gh, 18):
+                    pygame.draw.line(surf, c["track_border"], (roof.left + 1, rib), (roof.right - 1, rib), 1)
+
+        # 14. Batu taman & Pohon Pinus 2.5D berlapis
+        for bx, by, br in self.track.BOULDERS:
+            pygame.draw.circle(surf, c["boulder_base"], (int(bx), int(by)), int(br))
+            pygame.draw.circle(surf, c["boulder_light"], (int(bx - 2), int(by - 2)), max(2, int(br * 0.55)))
+
+        for tx, ty, tr in self.track.PINE_TREES:
+            pygame.draw.circle(surf, c["pine_dark"], (int(tx), int(ty)), int(tr))
+            pygame.draw.circle(
+                surf, c["pine_mid"], (int(tx - tr * 0.14), int(ty - tr * 0.14)), max(3, int(tr * 0.72))
+            )
+            pygame.draw.circle(
+                surf, c["pine_light"], (int(tx - tr * 0.28), int(ty - tr * 0.28)), max(2, int(tr * 0.40))
+            )
+
+        # 15. Papan Sponsor Miniatur (M6 / M8 / F1)
+        for bbx, bby, bblbl, acc_key in self.track.BILLBOARDS:
+            board = pygame.Rect(bbx, bby, 36, 16)
+            pygame.draw.rect(surf, c["panel"], board, border_radius=2)
+            pygame.draw.rect(surf, c[acc_key], (bbx, bby, 36, 3), border_radius=1)
+            pygame.draw.rect(surf, c["grandstand_roof"], board, width=1, border_radius=2)
+            ts = self.text.render("mono_xxs", bblbl, c["text_primary"])
+            surf.blit(ts, (board.centerx - ts.get_width() // 2, board.centery - ts.get_height() // 2 + 1))
+
+        # 16. Semburat cahaya matahari hangat halus dari pojok kiri-atas
+        sun = pygame.Surface((w, h), pygame.SRCALPHA)
+        for r_idx, rad in enumerate((340, 220, 120)):
+            pygame.draw.circle(sun, (*c["sun_wash"], 10 + r_idx * 6), (40, 20), rad)
+        surf.blit(sun, (0, 0))
+
+        # 17. Label tikungan T1–T9 & Sektor (dengan drop shadow agar tajam di atas rumput cerah)
         for label, frac, n_off in self.track.TURN_MARKERS:
             t_idx = int(frac * n) % n
             tp = self.track.points[t_idx] + self.track.normals[t_idx] * n_off
-            ts = self.text.render("mono_xxs", label, c["text_muted"])
+            ts_sh = self.text.render("mono_xxs", label, c["shadow"])
+            ts = self.text.render("mono_xxs", label, c["text_primary"])
             tx = max(8, min(w - ts.get_width() - 8, int(tp.x - ts.get_width() // 2)))
-            ty = max(46, min(h - ts.get_height() - 8, int(tp.y - ts.get_height() // 2)))
+            ty = max(54, min(h - ts.get_height() - 8, int(tp.y - ts.get_height() // 2)))
+            surf.blit(ts_sh, (tx + 1, ty + 1))
             surf.blit(ts, (tx, ty))
 
-        # 12. Header Sirkuit (pojok kiri atas, roman uppercase tegas tanpa miring)
-        pygame.draw.rect(surf, c["accent_racing"], (16, 15, 4, 22), border_radius=1)
+        for idx_s, frac in enumerate(self.track.SECTOR_SPLITS):
+            if idx_s == 0:
+                continue
+            s_idx = int(frac * n) % n
+            sp_s = self.track.points[s_idx]
+            sn_s = self.track.normals[s_idx]
+            tp = sp_s + sn_s * (self.track.track_width * 0.5 + 18.0)
+            slbl = self.text.render("mono_xxs", f"S{idx_s + 1}", sector_cols[idx_s])
+            pill = pygame.Rect(
+                int(tp.x - slbl.get_width() // 2) - 4,
+                int(tp.y - slbl.get_height() // 2) - 2,
+                slbl.get_width() + 8,
+                slbl.get_height() + 4,
+            )
+            pygame.draw.rect(surf, c["panel"], pill, border_radius=3)
+            surf.blit(slbl, (pill.x + 4, pill.y + 2))
+
+        # 18. Header Sirkuit & Label Pit/Start dalam pill karbon kontras tinggi (>= 7:1)
+        hdr_pill = pygame.Surface((238, 44), pygame.SRCALPHA)
+        hdr_pill.fill((*c["panel"], 224))
+        surf.blit(hdr_pill, (12, 10))
+        pygame.draw.rect(surf, c["panel_border"], (12, 10, 238, 44), width=1, border_radius=5)
+        pygame.draw.rect(surf, c["accent_racing"], (18, 17, 4, 28), border_radius=1)
         lbl_circuit = self.text.render("ui_sub", config.CIRCUIT_NAME.upper(), c["text_primary"])
-        surf.blit(lbl_circuit, (28, 12))
+        surf.blit(lbl_circuit, (30, 13))
         lbl_sub = self.text.render(
             "mono_xxs",
-            f"15 LAP  ·  9 TIKUNGAN  ·  PIT +{config.PIT_STOP_TIME:.0f}s",
-            c["text_muted"],
+            f"15 LAP · 9 TIKUNGAN · PIT +{config.PIT_STOP_TIME:.0f}s",
+            c["text_secondary"],
         )
-        surf.blit(lbl_sub, (28, 36))
+        surf.blit(lbl_sub, (30, 36))
 
-        # Label Pit Lane & Start/Finish
-        lbl_pit = self.text.render("mono_xxs", "PIT GARAGE / BOX", c["accent_amber"])
-        surf.blit(lbl_pit, (int(pb.x - lbl_pit.get_width() // 2), 240))
-
-        lbl_sf = self.text.render("mono_xxs", "START / FINISH", c["text_secondary"])
-        surf.blit(lbl_sf, (int(sp.x - lbl_sf.get_width() // 2), int(sp.y + 30)))
+        for txt, col, cx, cy in (
+            ("PIT GARAGE / BOX", c["accent_amber"], int(pb.x), 243),
+            ("START / FINISH", c["text_primary"], int(sp.x), int(sp.y + 34)),
+        ):
+            ls = self.text.render("mono_xxs", txt, col)
+            p_rect = pygame.Rect(cx - ls.get_width() // 2 - 6, cy - 2, ls.get_width() + 12, ls.get_height() + 4)
+            p_bg = pygame.Surface(p_rect.size, pygame.SRCALPHA)
+            p_bg.fill((*c["panel"], 214))
+            surf.blit(p_bg, p_rect.topleft)
+            surf.blit(ls, (p_rect.x + 6, p_rect.y + 2))
 
         # Bingkai hairline 1 px
         pygame.draw.rect(surf, c["panel_border"], (0, 0, w, h), width=1, border_radius=6)
         return surf
+
+    def _prerender_track_overpass(self) -> pygame.Surface:
+        """Merender jembatan ban (tire arch) 2.5D di layer atas mobil (1x saat start)."""
+        c = config.COLORS
+        w, h = self._track_rect.size
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+
+        b_pos, b_head = self.track.sample_position_and_heading(
+            self.track.BRIDGE_PROGRESS, world_space=False
+        )
+        b_tan = pygame.Vector2(math.cos(b_head), math.sin(b_head))
+        b_nrm = pygame.Vector2(-b_tan.y, b_tan.x)
+        half_span = self.track.track_width * 0.5 + 10.0
+
+        # Dua pilar tumpuan ban di tepi lintasan
+        for side in (-1.0, 1.0):
+            base = b_pos + b_nrm * (side * (half_span + 1.0))
+            pygame.draw.circle(surf, c["tire_arch_body"], (int(base.x), int(base.y)), 9)
+
+        # Badan lengkungan ban raksasa (melintang di atas aspal)
+        arch_poly = [
+            b_pos - b_nrm * half_span - b_tan * 10.0,
+            b_pos + b_nrm * half_span - b_tan * 10.0,
+            b_pos + b_nrm * half_span + b_tan * 10.0,
+            b_pos - b_nrm * half_span + b_tan * 10.0,
+        ]
+        pygame.draw.polygon(surf, c["tire_arch_body"], [(v.x, v.y) for v in arch_poly])
+
+        # Sisi terang matahari (kiri-atas jembatan) untuk efek lengkung 3D
+        hi_poly = [
+            b_pos - b_nrm * (half_span - 2.0) - b_tan * 9.0,
+            b_pos + b_nrm * (half_span - 2.0) - b_tan * 9.0,
+            b_pos + b_nrm * (half_span - 2.0) - b_tan * 2.0,
+            b_pos - b_nrm * (half_span - 2.0) - b_tan * 2.0,
+        ]
+        pygame.draw.polygon(surf, c["tire_arch_highlight"], [(v.x, v.y) for v in hi_poly])
+
+        # Garis tapak ban halus melintang & strip kuning balap di puncak lengkungan
+        for k in (-0.65, -0.32, 0.32, 0.65):
+            pa = b_pos + b_nrm * (half_span * k) - b_tan * 9.0
+            pb = b_pos + b_nrm * (half_span * k) + b_tan * 9.0
+            pygame.draw.line(surf, c["car_wheel"], (pa.x, pa.y), (pb.x, pb.y), 2)
+
+        stripe_a = b_pos - b_nrm * (half_span - 5.0)
+        stripe_b = b_pos + b_nrm * (half_span - 5.0)
+        pygame.draw.line(surf, c["tire_arch_stripe"], (stripe_a.x, stripe_a.y), (stripe_b.x, stripe_b.y), 3)
+        return surf
+
+    def _prerender_menu_scrim(self) -> pygame.Surface:
+        """Lapisan scrim karbon bertahap untuk Main Menu (pre-rendered 1x)."""
+        bg = config.COLORS["bg"]
+        w, h = config.WINDOW_SIZE
+        scrim = pygame.Surface((w, h), pygame.SRCALPHA)
+        scrim.fill((*bg, 96))
+        # Zona editorial kiri padat lalu memudar halus ke kanan (siluet sirkuit)
+        pygame.draw.rect(scrim, (*bg, 248), (0, 0, 440, h))
+        fade_steps = 44
+        step_w = 6
+        for i in range(fade_steps):
+            alpha = int(248 - (i / fade_steps) * 152)
+            pygame.draw.rect(scrim, (*bg, alpha), (440 + i * step_w, 0, step_w, h))
+        return scrim
 
     @staticmethod
     def _draw_closed_ribbon(
@@ -456,22 +653,38 @@ class GameRenderer:
         status_toast: str = "",
         post_race_tab: int = 0,
         selected_lap_idx: int = 0,
+        show_lagrange_chart: bool = True,
     ) -> None:
         """Merender seluruh layar 1280 x 720 secara berlapis."""
         self.buttons = []
         self.screen.fill(config.COLORS["bg"])
 
+        if state == GameState.MAIN_MENU:
+            self._draw_main_menu()
+            for btn in self.buttons:
+                self._draw_button(btn, hovered=btn.enabled and btn.rect.collidepoint(mouse_pos))
+            return
+
+        if state == GameState.ABOUT:
+            self._draw_about_screen()
+            for btn in self.buttons:
+                self._draw_button(btn, hovered=btn.enabled and btn.rect.collidepoint(mouse_pos))
+            return
+
         telemetry = sim.get_live_telemetry(sim.player)
 
-        # 1. Lapisan lintasan + partikel + mobil F1 + timing tower mini (aktif saat balapan)
+        # 1. Lapisan lintasan + partikel + mobil F1 + overpass jembatan ban + timing tower & banner misi
         self.screen.blit(self._track_surface, self._track_rect.topleft)
         self._draw_particles()
         self._draw_cars_on_track(sim, telemetry)
+        self.screen.blit(self._track_overpass, self._track_rect.topleft)
         if state != GameState.PRE_RACE:
             self._draw_live_timing_tower(sim)
+        if state == GameState.RACING:
+            self._draw_mission_banner(sim, telemetry)
 
-        # 2. Panel bawah: Grafik Telemetri Real-Time (tanpa card-in-card)
-        self._draw_telemetry_charts(sim)
+        # 2. Panel bawah: Grafik Telemetri & Kurva Lagrange Real-Time (tanpa card-in-card)
+        self._draw_telemetry_charts(sim, telemetry, show_lagrange_chart=show_lagrange_chart)
 
         # 3. Bilah atas siaran F1
         self._draw_top_bar(sim, state, fast_mode=fast_mode, fps=fps)
@@ -666,13 +879,13 @@ class GameRenderer:
             ]
             pygame.draw.polygon(self.screen, c["accent_orange"], flame_poly)
 
-        # Bayangan jatuh lembut di bawah sasis
+        # Bayangan jatuh lembut searah cahaya matahari diorama (+4, +5)
         shadow_poly = [
-            to_world(14.0, 0.0, 2.0, 3.0),
-            to_world(5.0, -6.5, 2.0, 3.0),
-            to_world(-13.5, -7.0, 2.0, 3.0),
-            to_world(-13.5, 7.0, 2.0, 3.0),
-            to_world(5.0, 6.5, 2.0, 3.0),
+            to_world(14.0, 0.0, 4.0, 5.0),
+            to_world(5.0, -6.5, 4.0, 5.0),
+            to_world(-13.5, -7.0, 4.0, 5.0),
+            to_world(-13.5, 7.0, 4.0, 5.0),
+            to_world(5.0, 6.5, 4.0, 5.0),
         ]
         pygame.draw.polygon(self.screen, c["shadow"], shadow_poly)
 
@@ -787,6 +1000,44 @@ class GameRenderer:
             self.screen.blit(ds, (tw_rect.right - ds.get_width() - 10, ry + 2))
             ry += 22
 
+    def _draw_mission_banner(self, sim: RaceSimulator, tel: LiveTelemetry) -> None:
+        """Strip arahan Race Engineer 1 baris di ruang atas-tengah lintasan (bebas overlap)."""
+        c = config.COLORS
+        rule_ok = len(sim.player.used_compounds) >= config.MIN_COMPOUNDS_REQUIRED
+        gap_s = sim.get_live_gap_s()
+
+        if tel.in_pit:
+            msg = f"SEDANG PIT STOP ({tel.in_pit_timer:.1f}s) — ganti ke {sim.player.next_compound}"
+            accent = c["accent_amber"]
+        elif tel.tire_cliff_warning:
+            msg = "[!] TIRE CLIFF (>=75%) — tekan [B] BOX sebelum pecah ban!"
+            accent = c["accent_red"]
+        elif tel.pit_requested:
+            msg = f"BOX AKTIF -> Ganti ke {sim.player.next_compound} di akhir Lap {tel.lap}"
+            accent = c["accent_amber"]
+        elif not rule_ok and tel.lap >= 5:
+            msg = "[!] Wajib >=2 kompon — tekan [B] BOX sebelum Lap 15"
+            accent = c["accent_amber"]
+        elif gap_s <= 0.0 and rule_ok:
+            msg = "POSISI MENANG — pertahankan keausan ban < 75%"
+            accent = c["accent_green"]
+        elif gap_s <= 0.0:
+            msg = "Di depan Rival AI · Ingat: wajib pit ganti kompon ke-2"
+            accent = c["accent_cyan"]
+        else:
+            msg = "Tertinggal dari AI — atur Push [3] atau strategi pit [B]"
+            accent = c["accent_racing"]
+
+        surf = self.text.render("ui_xxs", msg, c["text_primary"])
+        pill_w = min(374, surf.get_width() + 24)
+        pill = pygame.Rect(self._track_rect.x + 258, self._track_rect.y + 12, pill_w, 28)
+        bg = pygame.Surface(pill.size, pygame.SRCALPHA)
+        bg.fill((*c["panel"], 228))
+        self.screen.blit(bg, pill.topleft)
+        pygame.draw.rect(self.screen, accent, (pill.x, pill.y, 4, pill.h), border_radius=2)
+        pygame.draw.rect(self.screen, c["panel_border"], pill, width=1, border_radius=4)
+        self.screen.blit(surf, (pill.x + 12, pill.centery - surf.get_height() // 2))
+
     # ------------------------------------------------------------------
     # Bilah Atas Siaran F1 (Top Bar)
     # ------------------------------------------------------------------
@@ -881,13 +1132,19 @@ class GameRenderer:
                 border_radius=2,
             )
 
-        # Delta GAP ke Rival
+        # Status posisi bahasa manusia (DI DEPAN / TERTINGGAL)
         gap_s = sim.get_live_gap_s()
-        gap_sign = "+" if gap_s > 0.005 else ""
-        gap_col = c["accent_green"] if gap_s <= 0.0 else c["accent_red"]
-        gap_tag = "GAP"
-        gap_surf = self.text.render("mono_lg", f"{gap_tag} {gap_sign}{gap_s:.2f}s", gap_col)
-        self.screen.blit(gap_surf, (978, 16))
+        if abs(gap_s) <= 0.005:
+            gap_txt = "SEJAJAR 0.00s"
+            gap_col = c["text_secondary"]
+        elif gap_s < 0.0:
+            gap_txt = f"DI DEPAN {abs(gap_s):.2f}s"
+            gap_col = c["accent_green"]
+        else:
+            gap_txt = f"TERTINGGAL {gap_s:.2f}s"
+            gap_col = c["accent_red"]
+        gap_surf = self.text.render("mono_sm_b", gap_txt, gap_col)
+        self.screen.blit(gap_surf, (966, 18))
 
         # FPS redup di pojok kanan
         fps_surf = self.text.render("mono_xxs", f"{fps:3.0f} FPS", c["text_muted"])
@@ -946,7 +1203,7 @@ class GameRenderer:
         self.screen.blit(cap_s, (x_val - cap_s.get_width(), r.y + 72))
 
         # Thermal / Wear Gauge Bar dengan penanda 75% CLIFF
-        bar_rect = pygame.Rect(x_lbl, r.y + 96, r.w - 28, 12)
+        bar_rect = pygame.Rect(x_lbl, r.y + 92, r.w - 28, 11)
         pygame.draw.rect(self.screen, c["panel_recessed"], bar_rect, border_radius=3)
         fill_ratio = max(0.0, min(1.0, tel.wear_pct / 100.0))
         if fill_ratio > 0.0:
@@ -962,7 +1219,6 @@ class GameRenderer:
                 (bar_rect.x, bar_rect.y, max(2, int(bar_rect.w * fill_ratio)), bar_rect.h),
                 border_radius=3,
             )
-        # Garis skala 25%, 50%, 75% (cliff)
         for pct in (25, 50, 75):
             tx = bar_rect.x + int(bar_rect.w * (pct / 100.0))
             tcol = c["kerb_white"] if pct == 75 else c["panel_border"]
@@ -970,34 +1226,52 @@ class GameRenderer:
             pygame.draw.line(self.screen, tcol, (tx, bar_rect.y - 1), (tx, bar_rect.bottom + 1), tw)
         pygame.draw.rect(self.screen, c["panel_border"], bar_rect, width=1, border_radius=3)
 
-        # Blok Sorotan 2 Kolom Numerik (Modul 6 & Modul 8 — recessed strip tanpa card-in-card)
-        strip = pygame.Rect(x_lbl, r.y + 118, r.w - 28, 56)
+        # Blok Rantai Numerik Hidup: Modul 6 (r) -> Modul 8 (Delta t)
+        strip = pygame.Rect(x_lbl, r.y + 111, r.w - 28, 66)
         pygame.draw.rect(self.screen, c["panel_recessed"], strip, border_radius=5)
         mid_x = strip.centerx
         pygame.draw.line(self.screen, c["panel_divider"], (mid_x, strip.y + 8), (mid_x, strip.bottom - 8), 1)
 
-        # Kolom kiri: Modul 6
-        self.screen.blit(self.text.render("ui_xxs", "MODUL 6 · LAJU r", c["text_muted"]), (strip.x + 12, strip.y + 8))
-        m6_val = self.text.render("mono_md", f"{tel.wear_rate:.2f} %/lap", c["accent_cyan"])
-        self.screen.blit(m6_val, (strip.x + 12, strip.y + 27))
+        # Lencana panah kecil '->' di tengah pemisah (menunjukkan output M6 menjadi input M8)
+        arrow_s = self.text.render("mono_xxs", "->", c["accent_amber"])
+        arr_rect = pygame.Rect(mid_x - 10, strip.centery - 8, 20, 16)
+        pygame.draw.rect(self.screen, c["panel"], arr_rect, border_radius=3)
+        self.screen.blit(arrow_s, (arr_rect.centerx - arrow_s.get_width() // 2, arr_rect.y + 1))
 
-        # Kolom kanan: Modul 8
-        self.screen.blit(self.text.render("ui_xxs", "MODUL 8 · PENALTI", c["text_muted"]), (mid_x + 12, strip.y + 8))
+        # Kolom kiri: Modul 6 Beda Tengah
+        self.screen.blit(
+            self.text.render("ui_xxs", "MODUL 6 · BEDA TENGAH", c["text_muted"]), (strip.x + 10, strip.y + 6)
+        )
+        m6_val = self.text.render("mono_md", f"{tel.wear_rate:.2f} %/lap", c["accent_cyan"])
+        self.screen.blit(m6_val, (strip.x + 10, strip.y + 24))
+        self.screen.blit(
+            self.text.render("ui_micro", "r = (W+ - W-) / 2h", c["text_muted"]), (strip.x + 10, strip.y + 47)
+        )
+
+        # Kolom kanan: Modul 8 Interpolasi Lagrange
+        self.screen.blit(
+            self.text.render("ui_xxs", "MODUL 8 · LAGRANGE", c["text_muted"]), (mid_x + 14, strip.y + 6)
+        )
         pen_txt = f"+{tel.penalty_s:.2f} s/lap" if sim.mode_numerik else "0.00 s (Santai)"
         pen_col = c["accent_amber"] if sim.mode_numerik else c["text_muted"]
         m8_val = self.text.render("mono_md", pen_txt, pen_col)
-        self.screen.blit(m8_val, (mid_x + 12, strip.y + 27))
+        self.screen.blit(m8_val, (mid_x + 14, strip.y + 24))
+        r_clamped = clamp_laju(tel.wear_rate, config.RATE_CLAMP_BOUNDS)
+        m8_sub = f"r={r_clamped:.1f} -> penalti lap" if sim.mode_numerik else "penalti dinonaktifkan"
+        self.screen.blit(self.text.render("ui_micro", m8_sub, c["text_muted"]), (mid_x + 14, strip.y + 47))
 
-        # Baris ringkas waktu lap & total waktu
-        y = r.y + 186
-        for label, val in (
-            ("Est. Waktu Lap", f"{tel.projected_lap_time_s:.2f} s"),
-            ("Total Waktu Terkunci", f"{tel.total_time_s:.2f} s"),
-        ):
-            self.screen.blit(self.text.render("ui_sm", label, c["text_secondary"]), (x_lbl, y))
-            vs = self.text.render("mono_sm_b", val, c["text_primary"])
-            self.screen.blit(vs, (x_val - vs.get_width(), y))
-            y += 26
+        # Persamaan hidup waktu lap (T_dasar + mesin + M8 = Est. Waktu Lap) & Total Waktu
+        mode_spec = config.ENGINE_MODES[tel.engine_mode]
+        eq_lbl = f"Lap: {comp_spec.base_lap_time:.1f} {mode_spec.lap_time_delta:+.1f} +{tel.penalty_s:.2f}"
+        y = r.y + 188
+        self.screen.blit(self.text.render("mono_xs", eq_lbl, c["text_secondary"]), (x_lbl, y + 1))
+        vs1 = self.text.render("mono_sm_b", f"= {tel.projected_lap_time_s:.2f} s", c["text_primary"])
+        self.screen.blit(vs1, (x_val - vs1.get_width(), y))
+
+        y += 26
+        self.screen.blit(self.text.render("ui_sm", "Total Waktu Terkunci", c["text_secondary"]), (x_lbl, y))
+        vs2 = self.text.render("mono_sm_b", f"{tel.total_time_s:.2f} s", c["text_primary"])
+        self.screen.blit(vs2, (x_val - vs2.get_width(), y))
 
     # ------------------------------------------------------------------
     # Panel Kanan 2: KONTROL STRATEGI (Spasi 4-pt rapi, 12px margin bawah)
@@ -1016,10 +1290,11 @@ class GameRenderer:
         inner_w = r.w - pad * 2
         gap = config.SPACING["sm"]  # 8 px
         btn_w = (inner_w - gap * 2) // 3
-        y = r.y + 40
+        y = r.y + 37
 
-        # Row 1: Mode Mesin [1] Eco · [2] Normal · [3] Push
+        # Row 1: Mode Mesin dengan sublabel trade-off langsung di tombol
         hotkeys_eng = ("1", "2", "3")
+        eng_subs = {"Eco": "+0.7s · Awet", "Normal": "0.0s · Stabil", "Push": "-0.6s · Boros"}
         eng_enabled = (state in (GameState.PRE_RACE, GameState.RACING)) and not tel.in_pit
         for idx, mode_name in enumerate(config.ENGINE_MODE_ORDER):
             spec = config.ENGINE_MODES[mode_name]
@@ -1027,27 +1302,29 @@ class GameRenderer:
             self.buttons.append(
                 UIButton(
                     action_id=f"engine_{mode_name.lower()}",
-                    rect=pygame.Rect(bx, y, btn_w, 34),
+                    rect=pygame.Rect(bx, y, btn_w, 38),
                     label=f"[{hotkeys_eng[idx]}] {mode_name}",
+                    sublabel=eng_subs[mode_name],
                     active=(sim.player.engine_mode == mode_name),
                     enabled=eng_enabled,
                     accent=spec.color_rgb,
-                    font_key="ui_sm_b",
+                    font_key="ui_xs_b",
                 )
             )
         y += 42
 
-        # Row 2: Kompon Ban (Start saat PRE_RACE, Pit Berikutnya saat RACING)
+        # Row 2: Kompon Ban dengan sublabel kecepatan & ketahanan
         comp_hint = (
             "Kompon Start [Q/W/E]:"
             if state == GameState.PRE_RACE
             else "Kompon Pit Berikutnya [Q/W/E]:"
         )
-        self.screen.blit(self.text.render("ui_xs", comp_hint, c["text_secondary"]), (r.x + pad, y))
-        y += 18
+        self.screen.blit(self.text.render("ui_xxs", comp_hint, c["text_secondary"]), (r.x + pad, y))
+        y += 16
 
         hotkeys_comp = ("Q", "W", "E")
         short_names = {"Soft": "Soft", "Medium": "Med", "Hard": "Hard"}
+        comp_subs = {"Soft": "80.0s · Tipis", "Medium": "80.8s · Stabil", "Hard": "81.6s · Awet"}
         selected_comp = (
             sim.player.compound if state == GameState.PRE_RACE else sim.player.next_compound
         )
@@ -1057,8 +1334,9 @@ class GameRenderer:
             self.buttons.append(
                 UIButton(
                     action_id=f"compound_{comp_name.lower()}",
-                    rect=pygame.Rect(bx, y, btn_w, 32),
+                    rect=pygame.Rect(bx, y, btn_w, 38),
                     label=f"[{hotkeys_comp[idx]}] {short_names[comp_name]}",
+                    sublabel=comp_subs[comp_name],
                     active=(selected_comp == comp_name),
                     enabled=(state in (GameState.PRE_RACE, GameState.RACING)),
                     accent=spec.color_rgb,
@@ -1066,7 +1344,7 @@ class GameRenderer:
                     dot_color=spec.color_rgb,
                 )
             )
-        y += 40
+        y += 44
 
         # Row 3: CTA penuh BOX THIS LAP (bottom = r.y + 174 -> 12 px margin bawah!)
         pit_enabled = (
@@ -1147,20 +1425,39 @@ class GameRenderer:
     # ------------------------------------------------------------------
     # Panel Bawah Kiri: GRAFIK TELEMETRI (Zero Card-in-Card!)
     # ------------------------------------------------------------------
-    def _draw_telemetry_charts(self, sim: RaceSimulator) -> None:
+    def _draw_telemetry_charts(
+        self,
+        sim: RaceSimulator,
+        tel: LiveTelemetry,
+        *,
+        show_lagrange_chart: bool = True,
+    ) -> None:
         c = config.COLORS
         r = self._chart_rect
-        self._draw_panel_box(r, "GRAFIK TELEMETRI REAL-TIME (LAP 1 – 15)")
+        self._draw_panel_box(r, "GRAFIK TELEMETRI & NUMERIK LIVE")
 
-        # Legenda inline di kanan header panel
-        lx = r.right - 260
+        # Legenda inline + tombol toggle [G] Lagrange / Waktu Lap di kanan header
+        lx = r.right - 418
         ly = r.y + 15
-        pygame.draw.line(self.screen, c["player_car"], (lx, ly), (lx + 14, ly), 3)
-        self.screen.blit(self.text.render("ui_xxs", "Pemain", c["text_secondary"]), (lx + 18, ly - 7))
-        pygame.draw.line(self.screen, c["rival_car"], (lx + 78, ly), (lx + 92, ly), 2)
-        self.screen.blit(self.text.render("ui_xxs", "Rival AI", c["text_secondary"]), (lx + 96, ly - 7))
-        pygame.draw.line(self.screen, c["accent_amber"], (lx + 166, ly - 5), (lx + 166, ly + 5), 2)
-        self.screen.blit(self.text.render("ui_xxs", "Pit Stop", c["text_secondary"]), (lx + 172, ly - 7))
+        pygame.draw.line(self.screen, c["player_car"], (lx, ly), (lx + 12, ly), 3)
+        self.screen.blit(self.text.render("ui_xxs", "Pemain", c["text_secondary"]), (lx + 16, ly - 7))
+        pygame.draw.line(self.screen, c["rival_car"], (lx + 72, ly), (lx + 84, ly), 2)
+        self.screen.blit(self.text.render("ui_xxs", "Rival", c["text_secondary"]), (lx + 88, ly - 7))
+        pygame.draw.line(self.screen, c["accent_amber"], (lx + 132, ly - 5), (lx + 132, ly + 5), 2)
+        self.screen.blit(self.text.render("ui_xxs", "Pit", c["text_secondary"]), (lx + 138, ly - 7))
+
+        toggle_lbl = "[G] Kanan: Lagrange M8" if show_lagrange_chart else "[G] Kanan: Waktu Lap"
+        self.buttons.append(
+            UIButton(
+                action_id="toggle_chart",
+                rect=pygame.Rect(r.right - 196, r.y + 5, 184, 23),
+                label=toggle_lbl,
+                active=show_lagrange_chart,
+                enabled=True,
+                accent=c["accent_amber"],
+                font_key="ui_xxs",
+            )
+        )
 
         # Satu area plot terpadu dengan garis pemisah vertikal 1 px (tanpa kotak bersarang)
         inner = pygame.Rect(r.x + 12, r.y + 36, r.w - 24, r.h - 46)
@@ -1173,8 +1470,71 @@ class GameRenderer:
         left_rect = pygame.Rect(inner.x, inner.y, half_w - 6, inner.h)
         right_rect = pygame.Rect(mid_x + 6, inner.y, inner.w - half_w - 6, inner.h)
 
-        self._draw_lap_time_chart(left_rect, sim)
-        self._draw_wear_chart(right_rect, sim)
+        # Kiri selalu Keausan Ban W(u) (Modul 6); kanan Kurva Lagrange (Modul 8) atau Waktu Lap
+        self._draw_wear_chart(left_rect, sim)
+        if show_lagrange_chart:
+            self._draw_lagrange_chart(right_rect, sim, tel)
+        else:
+            self._draw_lap_time_chart(right_rect, sim)
+
+    def _draw_lagrange_chart(self, rect: pygame.Rect, sim: RaceSimulator, tel: LiveTelemetry) -> None:
+        """Memvisualkan kurva Interpolasi Lagrange 4 titik & titik (r, Delta t) aktif real-time."""
+        c = config.COLORS
+        hdr_txt = "Kurva Lagrange Delta t(r) — Modul 8 (4 Titik Kalibrasi)"
+        self.screen.blit(self.text.render("ui_xs", hdr_txt, c["text_secondary"]), (rect.x + 10, rect.y + 5))
+
+        plot = pygame.Rect(rect.x + 42, rect.y + 26, rect.w - 56, rect.h - 44)
+        r_min, r_max = config.RATE_CLAMP_BOUNDS
+        y_min, y_max = 0.0, 4.0
+
+        def map_r(r_val: float) -> int:
+            ratio = (max(r_min, min(r_max, r_val)) - r_min) / (r_max - r_min)
+            return int(plot.left + ratio * plot.w)
+
+        # Grid Y (detik penalti)
+        for val in (0.0, 1.0, 2.0, 3.0, 4.0):
+            py = self._map_y(val, y_min, y_max, plot)
+            pygame.draw.line(self.screen, c["chart_grid"], (plot.left, py), (plot.right, py), 1)
+            lbl = self.text.render("mono_xxs", f"{val:.0f}s", c["text_muted"])
+            self.screen.blit(lbl, (rect.x + 10, py - 6))
+
+        # Sumbu X (4 nilai absis kalibrasi r = 2, 6, 10, 14 %/lap)
+        for r_node, _ in config.CALIBRATION_POINTS:
+            px = map_r(r_node)
+            lbl = self.text.render("mono_xxs", f"r={r_node:.0f}", c["text_muted"])
+            self.screen.blit(lbl, (px - lbl.get_width() // 2, plot.bottom + 3))
+
+        # Kurva kubik Lagrange asli dari solvers.numerik.penalti_lagrange
+        curve_pts = [(map_r(rv), self._map_y(dtv, y_min, y_max, plot)) for rv, dtv in self._lagrange_curve]
+        curve_col = c["accent_amber"] if sim.mode_numerik else c["text_muted"]
+        pygame.draw.lines(self.screen, curve_col, False, curve_pts, 2)
+
+        # 4 titik simpul kalibrasi
+        for r_node, dt_node in config.CALIBRATION_POINTS:
+            nx = map_r(r_node)
+            ny = self._map_y(dt_node, y_min, y_max, plot)
+            pygame.draw.circle(self.screen, c["panel_recessed"], (nx, ny), 4)
+            pygame.draw.circle(self.screen, curve_col, (nx, ny), 4, width=2)
+
+        # Titik aktif pemain saat ini (r_clamp, penalty_s) + proyeksi putus-putus ke sumbu
+        r_active = clamp_laju(tel.wear_rate, config.RATE_CLAMP_BOUNDS)
+        dt_active = tel.penalty_s if sim.mode_numerik else 0.0
+        ax = map_r(r_active)
+        ay = self._map_y(dt_active, y_min, y_max, plot)
+
+        for sy in range(ay, plot.bottom, 5):
+            pygame.draw.line(self.screen, c["player_car"], (ax, sy), (ax, min(plot.bottom, sy + 2)), 1)
+        for sx in range(plot.left, ax, 5):
+            pygame.draw.line(self.screen, c["player_car"], (sx, ay), (min(ax, sx + 2), ay), 1)
+
+        pygame.draw.circle(self.screen, c["player_car"], (ax, ay), 5)
+        pygame.draw.circle(self.screen, c["kerb_white"], (ax, ay), 2)
+
+        # Label nilai titik aktif (geser sedikit turun saat penalti tinggi agar bebas garis proyeksi)
+        tag = f"r={r_active:.1f} -> +{dt_active:.2f}s" if sim.mode_numerik else "Mode Santai: +0.00s"
+        tag_s = self.text.render("mono_xxs", tag, c["player_car"] if sim.mode_numerik else c["text_muted"])
+        tag_y = plot.top + 22 if dt_active > 2.6 else plot.top + 2
+        self.screen.blit(tag_s, (plot.left + 6, tag_y))
 
     def _draw_lap_time_chart(self, rect: pygame.Rect, sim: RaceSimulator) -> None:
         c = config.COLORS
@@ -1347,8 +1707,8 @@ class GameRenderer:
         y += 28
 
         lines = [
-            "Kalahkan Rival AI dalam 15 lap dan gunakan minimal 2 kompon berbeda.",
-            "Pilih kompon [Q/W/E], mesin [1/2/3], & mode [M] lalu [B] untuk pit.",
+            "Mobil melaju otomatis — Anda Race Engineer! Atur mesin, kompon, & pit.",
+            "Menang: finis lebih cepat dari Rival AI + pakai minimal 2 kompon berbeda.",
         ]
         for line in lines:
             ls = self.text.render("ui_xs", line, c["text_secondary"])
@@ -1713,6 +2073,204 @@ class GameRenderer:
             (rx, ry),
         )
 
+    def _draw_main_menu(self) -> None:
+        """Layar Main Menu F1 Carbon Pit-Wall dengan 2 tombol utama: Start & About."""
+        c = config.COLORS
+        w, h = config.WINDOW_SIZE
+
+        # Siluet asli Sirkuit Nusantara 2.5D di sisi kanan + scrim karbon asimetris
+        self.screen.blit(self._track_surface, (424, 138))
+        self.screen.blit(self._track_overpass, (424, 138))
+        self.screen.blit(self._menu_scrim, (0, 0))
+
+        # Garis aksen F1 vertikal di tepi kiri layar & garis rambut horizontal atas/bawah
+        pygame.draw.rect(self.screen, c["accent_racing"], (0, 0, 5, h))
+        pygame.draw.line(self.screen, c["panel_divider"], (76, 84), (w - 56, 84), 1)
+        pygame.draw.line(self.screen, c["panel_divider"], (76, h - 68), (w - 56, h - 68), 1)
+
+        # Strip bendera kotak-kotak finis mikro di pojok kiri atas
+        for col_i in range(8):
+            for row_i in range(2):
+                sq = c["kerb_white"] if (col_i + row_i) % 2 == 0 else c["panel_recessed"]
+                pygame.draw.rect(self.screen, sq, (76 + col_i * 6, 46 + row_i * 6, 6, 6))
+        top_tag = self.text.render(
+            "mono_xxs", "25TI3101  ·  KOMPUTASI NUMERIK (PRAKTIKUM)", c["text_muted"]
+        )
+        self.screen.blit(top_tag, (136, 45))
+
+        # Blok Hero Judul (roman bold tegas, tanpa miring)
+        x0 = 76
+        title = self.text.render("ui_hero", config.GAME_TITLE.upper(), c["text_primary"])
+        self.screen.blit(title, (x0, 178))
+        pygame.draw.rect(self.screen, c["accent_racing"], (x0, 238, 72, 4), border_radius=1)
+
+        sub1 = self.text.render("ui_md", "Simulasi Strategi Pit Formula 1", c["text_secondary"])
+        self.screen.blit(sub1, (x0, 258))
+        sub2 = self.text.render(
+            "mono_xs",
+            f"{config.CIRCUIT_NAME}  ·  {config.TOTAL_LAPS} Lap  ·  2 Modul Numerik",
+            c["text_muted"],
+        )
+        self.screen.blit(sub2, (x0, 286))
+
+        # Tepat 2 tombol utama: 1. Start, 2. About
+        btn_w = 304
+        self.buttons.append(
+            UIButton(
+                action_id="menu_start",
+                rect=pygame.Rect(x0, 354, btn_w, 50),
+                label="[Enter]   START",
+                active=True,
+                enabled=True,
+                accent=c["accent_racing"],
+                font_key="ui_md_b",
+                solid_when_active=True,
+            )
+        )
+        self.buttons.append(
+            UIButton(
+                action_id="menu_about",
+                rect=pygame.Rect(x0, 418, btn_w, 46),
+                label="[A]   ABOUT",
+                active=False,
+                enabled=True,
+                accent=c["text_secondary"],
+                font_key="ui_md_b",
+            )
+        )
+
+        # Colophon bawah ringkas (fakta asli proyek)
+        footer_l = self.text.render(
+            "mono_xxs",
+            "MODUL 6 BEDA TENGAH   ·   MODUL 8 INTERPOLASI LAGRANGE",
+            c["text_muted"],
+        )
+        self.screen.blit(footer_l, (x0, h - 46))
+        footer_r = self.text.render("mono_xxs", "[Esc] Keluar", c["text_muted"])
+        self.screen.blit(footer_r, (w - 56 - footer_r.get_width(), h - 46))
+
+    def _draw_about_screen(self) -> None:
+        """Layar About ringkas bergaya Carbon Pit-Wall tanpa card-in-card."""
+        c = config.COLORS
+        w, h = config.WINDOW_SIZE
+
+        self.screen.blit(self._track_surface, (424, 138))
+        self.screen.blit(self._dim_overlay, (0, 0))
+        pygame.draw.rect(self.screen, c["accent_racing"], (0, 0, 5, h))
+
+        card = pygame.Rect(0, 0, 780, 492)
+        card.center = (w // 2, h // 2)
+        pygame.draw.rect(self.screen, c["panel"], card, border_radius=8)
+        pygame.draw.rect(self.screen, c["accent_racing"], (card.x, card.y, card.w, 4), border_radius=2)
+        pygame.draw.rect(self.screen, c["panel_border"], card, width=1, border_radius=8)
+
+        x = card.x + 32
+        rw = card.w - 64
+        y = card.y + 24
+
+        # Header
+        self.screen.blit(
+            self.text.render("ui_title", f"ABOUT  ·  {config.GAME_TITLE.upper()}", c["text_primary"]),
+            (x, y),
+        )
+        y += 36
+        self.screen.blit(
+            self.text.render(
+                "ui_sm",
+                "Tugas Besar 25TI3101 — Komputasi Numerik (Praktikum) · D-4 Teknik Informatika, JTK POLBAN",
+                c["accent_racing"],
+            ),
+            (x, y),
+        )
+        y += 30
+        pygame.draw.line(self.screen, c["panel_divider"], (x, y), (x + rw, y), 1)
+        y += 16
+
+        # Identitas pengembang
+        self.screen.blit(self.text.render("ui_xxs", "IDENTITAS PROYEK", c["text_muted"]), (x, y))
+        y += 20
+        self.screen.blit(
+            self.text.render(
+                "ui_sm",
+                "Pengembang: Mario Julius Christianto (NIM 241524014 · Kelas 3A-TI4)",
+                c["text_primary"],
+            ),
+            (x, y),
+        )
+        y += 24
+        self.screen.blit(
+            self.text.render(
+                "ui_xs",
+                "Simulasi strategi pit Formula 1 2D (15 lap, Sirkuit Nusantara) — kalahkan Rival AI dengan >= 2 kompon ban.",
+                c["text_secondary"],
+            ),
+            (x, y),
+        )
+        y += 28
+        pygame.draw.line(self.screen, c["panel_divider"], (x, y), (x + rw, y), 1)
+        y += 16
+
+        # Dua modul komputasi numerik
+        self.screen.blit(
+            self.text.render("ui_xxs", "METODE KOMPUTASI NUMERIK (SOLVERS/NUMERIK.PY)", c["text_muted"]),
+            (x, y),
+        )
+        y += 22
+        self.screen.blit(
+            self.text.render("mono_xs_b", "MODUL 6 — Beda Tengah (Central Difference, h = 0.5 lap)", c["accent_cyan"]),
+            (x, y),
+        )
+        y += 19
+        self.screen.blit(
+            self.text.render(
+                "ui_xs",
+                "Menghitung laju keausan ban sesaat r ~= (W(u+h) - W(u-h)) / (2h) berorde O(h^2).",
+                c["text_secondary"],
+            ),
+            (x, y),
+        )
+        y += 26
+        self.screen.blit(
+            self.text.render("mono_xs_b", "MODUL 8 — Interpolasi Polinomial Lagrange (4 Titik Kalibrasi)", c["accent_amber"]),
+            (x, y),
+        )
+        y += 19
+        self.screen.blit(
+            self.text.render(
+                "ui_xs",
+                "Mengonversi laju keausan r pada [2, 14] %/lap menjadi penalti waktu lap Delta t(r) (efek tire cliff).",
+                c["text_secondary"],
+            ),
+            (x, y),
+        )
+        y += 28
+        pygame.draw.line(self.screen, c["panel_divider"], (x, y), (x + rw, y), 1)
+        y += 16
+
+        # Kontrol ringkas
+        self.screen.blit(self.text.render("ui_xxs", "KONTROL UTAMA", c["text_muted"]), (x, y))
+        y += 20
+        for line in (
+            "[Space] Mulai / Pause    ·    [1/2/3] Mesin Eco / Normal / Push    ·    [Q/W/E] Kompon S / M / H",
+            "[B] Box This Lap (+20.0s)    ·    [F] Animasi 1x / 4x    ·    [M] Mode Numerik / Santai",
+        ):
+            self.screen.blit(self.text.render("mono_xs", line, c["text_primary"]), (x, y))
+            y += 20
+
+        # Tombol kembali
+        self.buttons.append(
+            UIButton(
+                action_id="menu_back",
+                rect=pygame.Rect(card.centerx - 124, card.bottom - 54, 248, 38),
+                label="[Esc] KEMBALI KE MENU",
+                active=True,
+                enabled=True,
+                accent=c["accent_racing"],
+                font_key="ui_sm_b",
+                solid_when_active=True,
+            )
+        )
+
     def _draw_status_toast(self, message: str) -> None:
         c = config.COLORS
         surf = self.text.render("ui_sm_b", message, c["text_primary"])
@@ -1745,7 +2303,7 @@ class GameRenderer:
         elif btn.active and btn.solid_when_active:
             bg = btn.accent
             border = btn.accent
-            txt_col = c["text_dark"]
+            txt_col = c["text_primary"] if btn.accent == c["accent_racing"] else c["text_dark"]
         elif btn.active:
             bg = c["button_active"]
             border = c["panel_border"]
@@ -1768,7 +2326,20 @@ class GameRenderer:
             pygame.draw.rect(self.screen, btn.accent, bar, border_radius=1)
 
         lbl = self.text.render(btn.font_key, btn.label, txt_col)
-        if btn.dot_color is not None:
+        if btn.sublabel:
+            sub_col = c["text_secondary"] if btn.enabled else c["text_muted"]
+            sub = self.text.render("ui_micro", btn.sublabel, sub_col)
+            top_y = btn.rect.y + 4
+            if btn.dot_color is not None:
+                dot_col = btn.dot_color if btn.enabled else c["text_muted"]
+                total_w = 10 + 4 + lbl.get_width()
+                sx = btn.rect.centerx - total_w // 2
+                pygame.draw.circle(self.screen, dot_col, (sx + 4, top_y + lbl.get_height() // 2), 4)
+                self.screen.blit(lbl, (sx + 12, top_y))
+            else:
+                self.screen.blit(lbl, (btn.rect.centerx - lbl.get_width() // 2, top_y))
+            self.screen.blit(sub, (btn.rect.centerx - sub.get_width() // 2, top_y + lbl.get_height() - 1))
+        elif btn.dot_color is not None:
             dot_col = btn.dot_color if btn.enabled else c["text_muted"]
             total_w = 10 + 6 + lbl.get_width()
             sx = btn.rect.centerx - total_w // 2

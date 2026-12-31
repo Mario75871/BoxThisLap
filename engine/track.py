@@ -123,7 +123,7 @@ class CircuitTrack:
     # Label tikungan (nama, progres lintasan, offset normal piksel; + = luar, - = dalam)
     TURN_MARKERS: tuple[tuple[str, float, float], ...] = (
         ("T1", 0.145, 36.0),
-        ("T2", 0.225, 34.0),
+        ("T2", 0.225, -30.0),
         ("T3", 0.300, 34.0),
         ("T4", 0.395, -34.0),
         ("T5", 0.475, 32.0),
@@ -131,6 +131,66 @@ class CircuitTrack:
         ("T7", 0.690, 38.0),
         ("T8", 0.765, -32.0),
         ("T9", 0.845, 34.0),
+    )
+
+    # Properti Miniatur 2.5D Diorama (koordinat lokal panel 840 x 444, bebas tumpang tindih trek/HUD)
+    BRIDGE_PROGRESS: float = 0.54
+
+    # Segmen dinding ban (start_f, end_f, side; +1.0 = sisi luar, -1.0 = sisi dalam)
+    TIRE_WALL_SEGMENTS: tuple[tuple[float, float, float], ...] = (
+        (0.09, 0.21, 1.0),
+        (0.25, 0.35, 1.0),
+        (0.63, 0.74, 1.0),
+        (0.80, 0.89, 1.0),
+        (0.37, 0.43, -1.0),
+    )
+
+    # Pohon pinus 2.5D berlapis: (x, y, radius)
+    PINE_TREES: tuple[tuple[float, float, float], ...] = (
+        # Rumpun infield kiri & tengah
+        (210.0, 182.0, 13.0),
+        (234.0, 198.0, 11.0),
+        (198.0, 214.0, 10.0),
+        (332.0, 186.0, 12.0),
+        (356.0, 172.0, 9.0),
+        # Rumpun infield kanan
+        (596.0, 210.0, 13.0),
+        (622.0, 224.0, 11.0),
+        (648.0, 206.0, 10.0),
+        (542.0, 222.0, 9.0),
+        # Sudut luar kiri, atas, & kanan
+        (42.0, 122.0, 12.0),
+        (30.0, 152.0, 9.0),
+        (34.0, 268.0, 12.0),
+        (46.0, 368.0, 11.0),
+        (422.0, 48.0, 10.0),
+        (490.0, 54.0, 11.0),
+        (796.0, 118.0, 11.0),
+        (794.0, 344.0, 12.0),
+        (772.0, 398.0, 10.0),
+    )
+
+    # Batu taman 2.5D: (x, y, radius)
+    BOULDERS: tuple[tuple[float, float, float], ...] = (
+        (254.0, 182.0, 7.0),
+        (612.0, 194.0, 7.0),
+        (56.0, 304.0, 7.0),
+        (790.0, 314.0, 6.0),
+        (456.0, 196.0, 6.0),
+    )
+
+    # Tribun penonton beratap putih: (x, y, w, h, orientation)
+    GRANDSTANDS: tuple[tuple[int, int, int, int, str], ...] = (
+        (206, 404, 126, 26, "horizontal_north"),
+        (520, 404, 126, 26, "horizontal_north"),
+        (798, 174, 26, 114, "vertical_west"),
+    )
+
+    # Papan sponsor miniatur: (x, y, label, accent_key)
+    BILLBOARDS: tuple[tuple[int, int, str, str], ...] = (
+        (162, 66, "M6", "accent_cyan"),
+        (548, 60, "M8", "accent_amber"),
+        (680, 404, "F1", "accent_racing"),
     )
 
     def __init__(

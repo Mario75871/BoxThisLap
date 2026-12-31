@@ -23,6 +23,7 @@ class GameApp:
         fast_mode: bool = False,
         initial_post_tab: int = 0,
         rival_preset: str = "conservative",
+        initial_screen: str = "menu",
     ) -> None:
         self.screen = screen
         self.clock = pygame.time.Clock()
@@ -33,6 +34,7 @@ class GameApp:
         self._default_post_tab = 1 if initial_post_tab == 1 else 0
         self.post_race_tab: int = self._default_post_tab
         self.selected_lap_idx: int = 0
+        self.show_lagrange_chart: bool = True
 
         self.track = CircuitTrack(config.LAYOUT["track_panel"])
         self.renderer = GameRenderer(screen, self.track)
@@ -42,13 +44,17 @@ class GameApp:
             rival_preset=self.rival_preset,
         )
 
-        self._state_stack: list[GameState] = [GameState.PRE_RACE]
+        self._state_stack: list[GameState] = [GameState.MAIN_MENU]
         self._toast_message: str = ""
         self._toast_timer: float = 0.0
         self._is_dummy_driver: bool = pygame.display.get_driver() == "dummy"
 
         if autostart:
             self._set_state(GameState.RACING)
+        elif initial_screen == "prerace":
+            self._set_state(GameState.PRE_RACE)
+        elif initial_screen == "about":
+            self._state_stack = [GameState.MAIN_MENU, GameState.ABOUT]
 
     @property
     def state(self) -> GameState:
@@ -92,6 +98,21 @@ class GameApp:
     def _dispatch_action(self, action_id: str) -> None:
         if action_id == "quit_game":
             self.running = False
+            return
+
+        if action_id == "menu_start":
+            if self.state == GameState.MAIN_MENU:
+                self._set_state(GameState.PRE_RACE)
+            return
+
+        if action_id == "menu_about":
+            if self.state == GameState.MAIN_MENU:
+                self._push_state(GameState.ABOUT)
+            return
+
+        if action_id == "menu_back":
+            if self.state == GameState.ABOUT:
+                self._pop_state()
             return
 
         if action_id == "start_race":
@@ -146,6 +167,10 @@ class GameApp:
                 else "Kecepatan animasi: 1x",
                 duration=1.8,
             )
+            return
+
+        if action_id == "toggle_chart":
+            self.show_lagrange_chart = not self.show_lagrange_chart
             return
 
         if action_id == "toggle_mode":
@@ -245,9 +270,25 @@ class GameApp:
                 self._handle_keydown(event.key)
 
     def _handle_keydown(self, key: int) -> None:
+        if self.state == GameState.MAIN_MENU:
+            if key == pygame.K_ESCAPE:
+                self.running = False
+            elif key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                self._dispatch_action("menu_start")
+            elif key == pygame.K_a:
+                self._dispatch_action("menu_about")
+            return
+
+        if self.state == GameState.ABOUT:
+            if key in (pygame.K_ESCAPE, pygame.K_BACKSPACE):
+                self._dispatch_action("menu_back")
+            return
+
         if key == pygame.K_ESCAPE:
             if self.state == GameState.RACING:
                 self._push_state(GameState.PAUSED)
+            elif self.state == GameState.PRE_RACE:
+                self._set_state(GameState.MAIN_MENU)
             else:
                 self.running = False
             return
@@ -274,6 +315,8 @@ class GameApp:
             self._dispatch_action("compound_hard")
         elif key == pygame.K_b:
             self._dispatch_action("toggle_pit")
+        elif key == pygame.K_g:
+            self._dispatch_action("toggle_chart")
         elif key == pygame.K_v and self.state == GameState.PRE_RACE:
             order = ("conservative", "balanced", "aggressive")
             next_idx = (order.index(self.rival_preset) + 1) % len(order)
@@ -339,6 +382,7 @@ class GameApp:
                 status_toast=self._toast_message,
                 post_race_tab=self.post_race_tab,
                 selected_lap_idx=self.selected_lap_idx,
+                show_lagrange_chart=self.show_lagrange_chart,
             )
             pygame.display.flip()
 

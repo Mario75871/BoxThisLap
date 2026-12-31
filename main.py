@@ -66,6 +66,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="conservative",
         help="Strategi Rival AI: 'conservative' (0-stop), 'balanced' (1-stop), atau 'aggressive' (1-stop).",
     )
+    parser.add_argument(
+        "--screen",
+        choices=("menu", "prerace", "about"),
+        default="menu",
+        help="Layar awal saat dibuka: 'menu' (default), 'prerace', atau 'about'.",
+    )
     return parser
 
 
@@ -91,6 +97,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fast_mode=(args.speed == 4),
             initial_post_tab=args.post_tab,
             rival_preset=args.rival,
+            initial_screen=args.screen,
         )
         frames = app.run(max_frames=args.frames, screenshot_path=args.shot)
         if args.frames > 0:

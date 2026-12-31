@@ -54,13 +54,44 @@ def test_headless_racing_smoke_dan_screenshot_1280x720(tmp_path: Path) -> None:
     assert _read_png_dimensions(shot_path) == config.WINDOW_SIZE
 
 
+def test_headless_main_menu_dan_about(tmp_path: Path) -> None:
+    """Default main.py membuka MAIN_MENU, dan --screen about membuka ABOUT (1280x720)."""
+    for extra_args, expected_state, fname in (
+        ([], "state=MAIN_MENU", "main_menu.png"),
+        (["--screen", "about"], "state=ABOUT", "about.png"),
+    ):
+        shot_path = tmp_path / fname
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "main.py"),
+                *extra_args,
+                "--frames",
+                "5",
+                "--shot",
+                str(shot_path),
+            ],
+            cwd=str(PROJECT_ROOT),
+            env=_headless_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+        assert expected_state in proc.stdout
+        assert shot_path.exists()
+        assert _read_png_dimensions(shot_path) == config.WINDOW_SIZE
+
+
 def test_headless_prerace_mode_santai(tmp_path: Path) -> None:
-    """main.py --mode santai --frames 10 harus lulus pada state PRE_RACE."""
+    """main.py --screen prerace --mode santai --frames 10 harus lulus pada state PRE_RACE."""
     shot_path = tmp_path / "prerace_santai.png"
     proc = subprocess.run(
         [
             sys.executable,
             str(PROJECT_ROOT / "main.py"),
+            "--screen",
+            "prerace",
             "--mode",
             "santai",
             "--frames",
